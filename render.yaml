@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: medical-backend
+    runtime: node
+    plan: free
+    region: oregon
+    branch: main
+    rootDir: .
+    # Include devDeps so `tsc` + @types work even when NODE_ENV=production
+    buildCommand: NPM_CONFIG_PRODUCTION=false npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: API_PREFIX
+        value: /api/v1
+      - key: WEB_ORIGIN
+        value: https://medical-website-9jg4.onrender.com
+      - key: CORS_ORIGINS
+        value: https://medical-website-9jg4.onrender.com,https://superadmin-medical.onrender.com
+      - key: COOKIE_SECURE
+        value: 'true'
+      - key: COOKIE_SAME_SITE
+        value: none
+      - key: CLIENT_LOGIN_ENABLED
+        value: 'true'
+      # Set these in the Render dashboard (do not commit secrets):
+      # MONGODB_URI, JWT_ACCESS_SECRET, JWT_REFRESH_SECRET, APP_URL
