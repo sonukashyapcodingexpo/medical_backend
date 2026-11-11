@@ -1,0 +1,16 @@
+process.env.NODE_ENV = 'test'
+process.env.PORT = process.env.PORT ?? '4000'
+process.env.API_PREFIX = process.env.API_PREFIX ?? '/api/v1'
+process.env.APP_NAME = process.env.APP_NAME ?? 'HealthHome Cares'
+process.env.APP_URL = process.env.APP_URL ?? 'http://localhost:4000'
+process.env.WEB_ORIGIN = process.env.WEB_ORIGIN ?? 'http://localhost:5173'
+process.env.CORS_ORIGINS = process.env.CORS_ORIGINS ?? 'http://localhost:5173'
+process.env.MONGODB_URI = process.env.MONGODB_URI ?? 'mongodb://127.0.0.1:27017/healthhome-test'
+process.env.LOG_LEVEL = process.env.LOG_LEVEL ?? 'silent'
+process.env.JOB_LOCK_TTL_MS = process.env.JOB_LOCK_TTL_MS ?? '5000'
+process.env.JWT_ACCESS_SECRET =
+  process.env.JWT_ACCESS_SECRET ?? 'test-access-secret-min-32-characters!!'
+process.env.JWT_REFRESH_SECRET =
+  process.env.JWT_REFRESH_SECRET ?? 'test-refresh-secret-min-32-characters!'
+process.env.CLIENT_LOGIN_ENABLED = process.env.CLIENT_LOGIN_ENABLED ?? 'true'
+process.env.REFRESH_COOKIE_NAME = process.env.REFRESH_COOKIE_NAME ?? 'hh_refresh_token'
