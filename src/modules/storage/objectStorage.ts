@@ -75,12 +75,12 @@ function createCloudinaryUploadDescriptor(input: {
   const cloud = env.CLOUDINARY_CLOUD_NAME!
   const root = (env.CLOUDINARY_FOLDER || 'healthhome').replace(/^\/+|\/+$/g, '')
   const folder = `${root}/${input.folder}`
-  const publicId = `${folder}/${input.accountUserId}/${randomUUID()}-${safeFileName(input.fileName)}`
+  // public_id must not repeat `folder` — Cloudinary rejects that signed upload.
+  const publicId = `${input.accountUserId}/${randomUUID()}-${safeFileName(input.fileName).replace(/\.[^.]+$/, '')}`
   const timestamp = Math.floor(Date.now() / 1000)
-  // Compress on Cloudinary at ingest (in addition to client-side compression).
-  const eager = 'c_limit,w_1600,h_1600,q_auto:good,f_auto'
+  // Image eager transforms fail PDF uploads (registration certificates). The
+  // browser already compresses before this request.
   const signedParams = {
-    eager,
     folder,
     public_id: publicId,
     timestamp,
@@ -90,8 +90,8 @@ function createCloudinaryUploadDescriptor(input: {
   return {
     provider: 'cloudinary' as const,
     bucket: cloud,
-    key: publicId,
-    uploadUrl: `https://api.cloudinary.com/v1_1/${cloud}/image/upload`,
+    key: `${folder}/${publicId}`,
+    uploadUrl: `https://api.cloudinary.com/v1_1/${cloud}/auto/upload`,
     method: 'POST' as const,
     expiresInSeconds: 900,
     headers: {} as Record<string, string>,
@@ -101,7 +101,6 @@ function createCloudinaryUploadDescriptor(input: {
       signature,
       folder,
       public_id: publicId,
-      eager,
     },
     mimeType: input.mimeType,
   }
