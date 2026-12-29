@@ -56,18 +56,57 @@ paymentsRouter.post(
 )
 
 paymentsRouter.post(
+  '/webhooks/phonepe',
+  validate(z.object({ response: z.string().min(1) })),
+  asyncHandler(async (req, res) => {
+    const checksum = req.header('x-verify') ?? ''
+    const base64Response = (req.body as { response: string }).response
+    if (!verifyPhonePeChecksum(base64Response, '', checksum)) {
+      throw new ApiError(401, 'Invalid PhonePe webhook checksum', { code: 'WEBHOOK_INVALID' })
+    }
+    let decoded: {
+      data?: { merchantTransactionId?: string; transactionId?: string }
+      code?: string
+    } = {}
+    try {
+      decoded = JSON.parse(Buffer.from(base64Response, 'base64').toString('utf8'))
+    } catch {
+      throw new ApiError(400, 'Malformed PhonePe webhook payload', { code: 'WEBHOOK_INVALID' })
+    }
+    const merchantTransactionId = decoded?.data?.merchantTransactionId
+    if (!merchantTransactionId) {
+      throw new ApiError(400, 'Missing merchantTransactionId', { code: 'WEBHOOK_INVALID' })
+    }
+    const eventId = `phonepe:${merchantTransactionId}:${decoded?.data?.transactionId ?? decoded?.code ?? 'evt'}`
+    const result = await paymentService.verifyPhonePePayment({
+      merchantTransactionId,
+      providerEventId: eventId,
+    })
+    res.status(200).json(successResponse(result, 'PhonePe webhook processed'))
+  }),
+)
+
+paymentsRouter.post(
+  '/:id/verify',
+  authenticate,
+  asyncHandler(async (req, res) => {
+    const result = await paymentService.verifyPhonePePayment({
+      paymentId: String(req.params.id),
+      accountUserId: req.user!.id,
+      isAdmin: req.user!.role === 'admin',
+    })
+    res.status(200).json(successResponse(result, 'Payment status checked'))
+  }),
+)
+
+paymentsRouter.post(
   '/webhook',
   validate(webhookSchema),
   asyncHandler(async (req, res) => {
     if (env.PAYMENT_PROVIDER === 'phonepe') {
-      const checksum = req.header('x-verify') ?? ''
-      const base64 = Buffer.from(JSON.stringify(req.body)).toString('base64')
-      if (!verifyPhonePeChecksum(base64, '/pg/v1/status', checksum)) {
-        // Allow mock-shaped webhooks in test without checksum when salt unset
-        if (env.PHONEPE_SALT_KEY) {
-          throw new ApiError(401, 'Invalid PhonePe checksum', { code: 'WEBHOOK_INVALID' })
-        }
-      }
+      throw new ApiError(400, 'Use /payments/webhooks/phonepe for PhonePe callbacks', {
+        code: 'WEBHOOK_ROUTE_MISMATCH',
+      })
     }
     if (env.PAYMENT_PROVIDER === 'razorpay') {
       const signature = req.header('x-razorpay-signature') ?? ''

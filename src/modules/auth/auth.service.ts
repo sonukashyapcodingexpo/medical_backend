@@ -12,6 +12,7 @@ import {
   hashToken,
   refreshExpiryDate,
 } from './token.service.js'
+import { sendEmail } from '../notifications/providers/delivery.providers.js'
 import { ensureAccountHolderProfile } from '../users/users.service.js'
 import { User, type UserDocument } from './user.model.js'
 
@@ -207,11 +208,29 @@ export async function updateMe(
   return toPublicUser(user)
 }
 
-export async function forgotPassword(emailRaw: string): Promise<void> {
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+export async function forgotPassword(
+  emailRaw: string,
+  opts?: { audience?: 'patient' | 'admin' },
+): Promise<{ emailConfigured: boolean }> {
+  const emailConfigured =
+    env.EMAIL_PROVIDER === 'mock'
+      ? true
+      : env.EMAIL_PROVIDER === 'resend' || env.EMAIL_PROVIDER === 'auto'
+        ? Boolean(env.RESEND_API_KEY)
+        : false
+
   const email = emailRaw.toLowerCase()
   const user = await User.findOne({ email, deletedAt: null })
   if (!user) {
-    return
+    return { emailConfigured }
   }
 
   const token = createPasswordResetToken()
@@ -219,10 +238,34 @@ export async function forgotPassword(emailRaw: string): Promise<void> {
   user.passwordResetExpiresAt = new Date(Date.now() + 30 * 60 * 1000)
   await user.save()
 
-  // Phase 1: no email provider yet — log reset token only outside production.
-  if (!env.isProd) {
-    logger.info({ email, resetToken: token }, 'Password reset token issued (dev/test)')
+  const baseOrigin = (
+    env.corsOrigins[opts?.audience === 'admin' ? 1 : 0] ||
+    env.WEB_ORIGIN ||
+    'http://localhost:5173'
+  ).replace(/\/$/, '')
+  const resetPath = opts?.audience === 'admin' ? '/admin/reset-password' : '/reset-password'
+  const resetUrl = `${baseOrigin}${resetPath}?token=${encodeURIComponent(token)}`
+
+  const delivery = await sendEmail({
+    to: email,
+    subject: `Reset your ${env.APP_NAME} password`,
+    text: `Use this link within 30 minutes to reset your ${env.APP_NAME} password:\n\n${resetUrl}\n\nIf you did not request this, you can safely ignore this email.`,
+    html: `<div style="font-family:Arial,sans-serif;line-height:1.6;color:#143A28;max-width:520px;margin:0 auto">
+      <h2 style="margin-bottom:8px">Reset your ${escapeHtml(env.APP_NAME)} password</h2>
+      <p>Click the button below within 30 minutes to set a new password:</p>
+      <p style="margin:24px 0"><a href="${escapeHtml(resetUrl)}" style="background:#1B6B3A;color:#ffffff;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:bold;display:inline-block">Reset password</a></p>
+      <p style="font-size:13px;color:#4C6550">Or copy this link: <a href="${escapeHtml(resetUrl)}">${escapeHtml(resetUrl)}</a></p>
+      <p style="font-size:12px;color:#6F8474">If you did not request a password reset, you can safely ignore this email.</p>
+    </div>`,
+  })
+
+  if (delivery.status === 'failed') {
+    logger.warn({ email, detail: delivery.detail }, 'Password reset email failed to send')
+  } else if (delivery.status === 'skipped' && !env.isProd) {
+    logger.info({ email, resetToken: token }, 'Password reset token issued (email skipped in dev/test)')
   }
+
+  return { emailConfigured }
 }
 
 export async function resetPassword(token: string, password: string): Promise<void> {

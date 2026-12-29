@@ -6,6 +6,7 @@ const dayWindowSchema = new Schema(
     day: { type: String, required: true },
     from: { type: String, required: true },
     to: { type: String, required: true },
+    isAvailable: { type: Boolean, default: true },
   },
   { _id: false },
 )

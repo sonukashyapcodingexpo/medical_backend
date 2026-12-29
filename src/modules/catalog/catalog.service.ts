@@ -3,6 +3,12 @@ import { AppSettings } from '../admin/appSettings.model.js'
 import { CatalogItem } from './catalogItem.model.js'
 import { DELHI_NCR_AREAS } from './catalog.types.js'
 import { EquipmentProduct } from './equipmentProduct.model.js'
+import {
+  generateAvailableSlotsForDate,
+  isValidIsoDate,
+  timeToMinutes,
+} from '../common/schedule.js'
+import { Booking } from '../bookings/booking.model.js'
 import { Professional } from './professional.model.js'
 import { Specialty } from './specialty.model.js'
 import { DEFAULT_SPECIALTIES, specialtyIdFromName } from './specialty.seed.js'
@@ -77,6 +83,10 @@ export async function seedCatalog(options?: { force?: boolean }) {
   }
 }
 
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
 export async function listServices(query: {
   category?: string
   q?: string
@@ -87,10 +97,12 @@ export async function listServices(query: {
   if (query.category && query.category !== 'All') {
     filter.category = query.category
   }
-  if (query.q) {
+  const q = query.q?.trim()
+  if (q) {
+    const safe = escapeRegex(q)
     filter.$or = [
-      { title: { $regex: query.q, $options: 'i' } },
-      { description: { $regex: query.q, $options: 'i' } },
+      { title: { $regex: safe, $options: 'i' } },
+      { description: { $regex: safe, $options: 'i' } },
     ]
   }
 
@@ -106,6 +118,14 @@ export async function listServices(query: {
   }
 }
 
+export async function getServiceById(id: string) {
+  const doc = await CatalogItem.findOne({ _id: id, active: true })
+  if (!doc) {
+    throw new ApiError(404, 'Service not found', { code: 'SERVICE_NOT_FOUND' })
+  }
+  return serializeDoc(doc)
+}
+
 export async function listProfessionals(query: {
   specialty?: string
   role?: 'doctor' | 'nurse' | 'physiotherapist'
@@ -118,10 +138,12 @@ export async function listProfessionals(query: {
   if (query.specialty) filter.specialty = query.specialty
   if (query.role) filter.role = query.role
   if (query.available != null) filter.isAvailable = query.available
-  if (query.q) {
+  const q = query.q?.trim()
+  if (q) {
+    const safe = escapeRegex(q)
     filter.$or = [
-      { name: { $regex: query.q, $options: 'i' } },
-      { specialty: { $regex: query.q, $options: 'i' } },
+      { name: { $regex: safe, $options: 'i' } },
+      { specialty: { $regex: safe, $options: 'i' } },
     ]
   }
 
@@ -145,6 +167,42 @@ export async function getProfessionalById(id: string) {
   return serializePublicProfessional(doc)
 }
 
+export async function getProfessionalAvailableSlots(id: string, date: string) {
+  if (!isValidIsoDate(date)) {
+    throw new ApiError(400, 'date must be a valid YYYY-MM-DD calendar date', {
+      code: 'VALIDATION_ERROR',
+    })
+  }
+  const pro = await Professional.findOne({ _id: id, active: true })
+  if (!pro) {
+    throw new ApiError(404, 'Professional not found', { code: 'PROFESSIONAL_NOT_FOUND' })
+  }
+  if (!pro.isAvailable) {
+    return { date, professionalId: id, slots: [] as Array<{ start: string; end: string }> }
+  }
+  const bookings = await Booking.find({
+    professionalId: id,
+    scheduledDate: date,
+    status: { $in: ['PendingPayment', 'Upcoming', 'Active'] },
+  })
+    .select('scheduledSlotStart scheduledSlotEnd')
+    .lean()
+  const bookedIntervals = bookings
+    .map((b) => ({
+      startMin: timeToMinutes(b.scheduledSlotStart),
+      endMin: timeToMinutes(b.scheduledSlotEnd),
+    }))
+    .filter((i) => i.startMin >= 0 && i.endMin > i.startMin)
+
+  const slots = generateAvailableSlotsForDate(
+    pro.availability as Array<{ day: string; from: string; to: string; isAvailable?: boolean }>,
+    date,
+    pro.consultationMinutes || 30,
+    bookedIntervals,
+  )
+  return { date, professionalId: id, slotMinutes: pro.consultationMinutes || 30, slots }
+}
+
 export async function listEquipment(query: {
   category?: string
   q?: string
@@ -153,10 +211,12 @@ export async function listEquipment(query: {
 }) {
   const filter: Record<string, unknown> = { published: true }
   if (query.category) filter.category = query.category
-  if (query.q) {
+  const q = query.q?.trim()
+  if (q) {
+    const safe = escapeRegex(q)
     filter.$or = [
-      { name: { $regex: query.q, $options: 'i' } },
-      { subtitle: { $regex: query.q, $options: 'i' } },
+      { name: { $regex: safe, $options: 'i' } },
+      { subtitle: { $regex: safe, $options: 'i' } },
     ]
   }
 

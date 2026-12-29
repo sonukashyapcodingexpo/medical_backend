@@ -5,6 +5,8 @@ import { createApp } from '../src/app.js'
 import { connectDb, disconnectDb } from '../src/config/db.js'
 import { env } from '../src/config/env.js'
 import { seedCatalog } from '../src/modules/catalog/catalog.service.js'
+import { Booking } from '../src/modules/bookings/booking.model.js'
+import { todayInKolkataIso } from '../src/modules/common/schedule.js'
 import { MedicalRecordAccessLog } from '../src/modules/medical-records/medicalRecord.model.js'
 
 describe('Phase 3 family ACL + clinical + video stub', () => {
@@ -153,6 +155,12 @@ describe('Phase 3 family ACL + clinical + video stub', () => {
   })
 
   it('issues a stub video join token for paid video booking', async () => {
+    // Pick the next Tuesday (Asia/Kolkata) so Priya's Tue 09:00-13:00 availability always matches.
+    const now = new Date()
+    const dt = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1))
+    while (dt.getUTCDay() !== 2) dt.setUTCDate(dt.getUTCDate() + 1)
+    const scheduledDate = dt.toISOString().slice(0, 10)
+
     const booking = await request(app)
       .post(`${env.API_PREFIX}/bookings`)
       .set('Authorization', `Bearer ${token}`)
@@ -161,7 +169,7 @@ describe('Phase 3 family ACL + clinical + video stub', () => {
         kind: 'video_consult',
         professionalId: 'priya',
         patientProfileId: holderProfileId,
-        scheduledDate: '2026-12-01',
+        scheduledDate,
         scheduledSlotStart: '09:00',
         scheduledSlotEnd: '09:15',
         mode: 'video',
@@ -178,10 +186,28 @@ describe('Phase 3 family ACL + clinical + video stub', () => {
       .set('Authorization', `Bearer ${token}`)
       .send({ paymentId: intent.body.data.id })
 
-    const session = await request(app)
-      .post(`${env.API_PREFIX}/video/sessions`)
-      .set('Authorization', `Bearer ${token}`)
-      .send({ bookingId: booking.body.data.id })
+    await Booking.findByIdAndUpdate(booking.body.data.id, {
+      $set: {
+        scheduledDate: todayInKolkataIso(),
+        scheduledSlotStart: '00:00',
+        scheduledSlotEnd: '23:59',
+      },
+    })
+
+    const prevAgoraId = env.AGORA_APP_ID
+    const prevAgoraCert = env.AGORA_APP_CERTIFICATE
+    ;(env as { AGORA_APP_ID?: string }).AGORA_APP_ID = undefined
+    ;(env as { AGORA_APP_CERTIFICATE?: string }).AGORA_APP_CERTIFICATE = undefined
+    let session
+    try {
+      session = await request(app)
+        .post(`${env.API_PREFIX}/video/sessions`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({ bookingId: booking.body.data.id })
+    } finally {
+      ;(env as { AGORA_APP_ID?: string }).AGORA_APP_ID = prevAgoraId
+      ;(env as { AGORA_APP_CERTIFICATE?: string }).AGORA_APP_CERTIFICATE = prevAgoraCert
+    }
     expect(session.status).toBe(201)
     expect(session.body.data.provider).toBe('stub')
     expect(session.body.data.token).toBeTruthy()

@@ -71,6 +71,7 @@ const documentSchema = new Schema(
       enum: ['pending', 'verified', 'rejected'],
       default: 'pending',
     },
+    expiresAt: { type: Date, index: true },
   },
   { timestamps: true },
 )

@@ -1,7 +1,13 @@
 import { ApiError } from '../../utils/ApiError.js'
 import { User } from '../auth/user.model.js'
 import { PatientProfile } from '../users/patientProfile.model.js'
+import { accruePayoutForCompletedBooking } from '../finance/finance.service.js'
 import { Booking } from '../bookings/booking.model.js'
+import {
+  allowedNextBookingStatuses,
+  assertBookingTransition,
+} from '../bookings/bookingTransitions.js'
+import { releaseInterval } from '../bookings/dayOccupancy.model.js'
 import { ProfessionalApplication } from '../applications/application.model.js'
 import { EquipmentOrder, serializeEquipmentOrder } from '../equipment/equipmentOrder.model.js'
 import { Payment } from '../payments/payment.model.js'
@@ -48,53 +54,77 @@ export async function getMetrics() {
   }
 }
 
-export async function listUsers(q?: string) {
+export async function listUsers(q?: string, page = 1, limit = 50) {
   const filter: Record<string, unknown> = { deletedAt: null }
   if (q?.trim()) {
     const re = new RegExp(q.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
     filter.$or = [{ name: re }, { email: re }, { phone: re }]
   }
-  const rows = await User.find(filter)
-    .select('name email phone role city createdAt')
-    .sort({ createdAt: -1 })
-    .limit(200)
-  return rows.map((u) => ({
-    id: String(u._id),
-    name: u.name,
-    email: u.email,
-    phone: u.phone ?? undefined,
-    role: u.role,
-    city: u.city ?? undefined,
-    createdAt: (u as { createdAt?: Date }).createdAt?.toISOString?.(),
-  }))
+  const safeLimit = Math.min(Math.max(limit, 1), 100)
+  const safePage = Math.max(page, 1)
+  const [rows, total] = await Promise.all([
+    User.find(filter)
+      .select('name email phone role city createdAt')
+      .sort({ createdAt: -1 })
+      .skip((safePage - 1) * safeLimit)
+      .limit(safeLimit),
+    User.countDocuments(filter),
+  ])
+  return {
+    items: rows.map((u) => ({
+      id: String(u._id),
+      name: u.name,
+      email: u.email,
+      phone: u.phone ?? undefined,
+      role: u.role,
+      city: u.city ?? undefined,
+      createdAt: (u as { createdAt?: Date }).createdAt?.toISOString?.(),
+    })),
+    page: safePage,
+    limit: safeLimit,
+    total,
+  }
 }
 
-export async function listPatients(q?: string) {
+export async function listPatients(q?: string, page = 1, limit = 50) {
   const filter: Record<string, unknown> = { deletedAt: null }
   if (q?.trim()) {
     const re = new RegExp(q.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
     filter.name = re
   }
-  const rows = await PatientProfile.find(filter).sort({ updatedAt: -1 }).limit(200)
+  const safeLimit = Math.min(Math.max(limit, 1), 100)
+  const safePage = Math.max(page, 1)
+  const [rows, total] = await Promise.all([
+    PatientProfile.find(filter)
+      .sort({ updatedAt: -1 })
+      .skip((safePage - 1) * safeLimit)
+      .limit(safeLimit),
+    PatientProfile.countDocuments(filter),
+  ])
   const userIds = [...new Set(rows.map((r) => String(r.accountUserId)))]
   const users = await User.find({ _id: { $in: userIds } }).select('name email phone')
   const byId = new Map(users.map((u) => [String(u._id), u]))
-  return rows.map((p) => {
-    const account = byId.get(String(p.accountUserId))
-    return {
-      id: String(p._id),
-      name: p.name,
-      relation: p.relation ?? undefined,
-      age: p.age ?? undefined,
-      gender: p.gender ?? undefined,
-      isDefault: Boolean(p.isDefault),
-      accountUserId: String(p.accountUserId),
-      accountName: account?.name,
-      accountEmail: account?.email,
-      accountPhone: account?.phone ?? undefined,
-      createdAt: (p as { createdAt?: Date }).createdAt?.toISOString?.(),
-    }
-  })
+  return {
+    items: rows.map((p) => {
+      const account = byId.get(String(p.accountUserId))
+      return {
+        id: String(p._id),
+        name: p.name,
+        relation: p.relation ?? undefined,
+        age: p.age ?? undefined,
+        gender: p.gender ?? undefined,
+        isDefault: Boolean(p.isDefault),
+        accountUserId: String(p.accountUserId),
+        accountName: account?.name,
+        accountEmail: account?.email,
+        accountPhone: account?.phone ?? undefined,
+        createdAt: (p as { createdAt?: Date }).createdAt?.toISOString?.(),
+      }
+    }),
+    page: safePage,
+    limit: safeLimit,
+    total,
+  }
 }
 
 export async function getPatient(id: string) {
@@ -133,6 +163,19 @@ export async function getSettings() {
     visitLengthMinutes: doc.visitLengthMinutes,
     areas: doc.areas ?? [],
     bookingHoursNote: doc.bookingHoursNote,
+    platformCommissionPercent: doc.platformCommissionPercent ?? 15,
+    credentialExpiryWarningDays: doc.credentialExpiryWarningDays ?? 30,
+    cancelFullRefundHours: doc.cancelFullRefundHours ?? 24,
+    cancelPartialRefundHours: doc.cancelPartialRefundHours ?? 6,
+    cancelPartialRefundPercent: doc.cancelPartialRefundPercent ?? 50,
+    rescheduleCutoffHours: doc.rescheduleCutoffHours ?? 6,
+    maxReschedulesPerBooking: doc.maxReschedulesPerBooking ?? 2,
+    supplierLegalName: doc.supplierLegalName ?? 'HealthHome Cares',
+    supplierGstin: doc.supplierGstin ?? '',
+    supplierAddress: doc.supplierAddress ?? '',
+    supplierState: doc.supplierState ?? 'Delhi',
+    supplierStateCode: doc.supplierStateCode ?? '07',
+    defaultGstPercent: doc.defaultGstPercent ?? 18,
   }
 }
 
@@ -142,6 +185,19 @@ export async function putSettings(input: {
   visitLengthMinutes?: number
   areas?: string[]
   bookingHoursNote?: string
+  platformCommissionPercent?: number
+  credentialExpiryWarningDays?: number
+  cancelFullRefundHours?: number
+  cancelPartialRefundHours?: number
+  cancelPartialRefundPercent?: number
+  rescheduleCutoffHours?: number
+  maxReschedulesPerBooking?: number
+  supplierLegalName?: string
+  supplierGstin?: string
+  supplierAddress?: string
+  supplierState?: string
+  supplierStateCode?: string
+  defaultGstPercent?: number
 }) {
   const doc = await AppSettings.findOneAndUpdate(
     { key: 'default' },
@@ -156,6 +212,45 @@ export async function putSettings(input: {
         ...(input.bookingHoursNote !== undefined
           ? { bookingHoursNote: input.bookingHoursNote }
           : {}),
+        ...(input.platformCommissionPercent !== undefined
+          ? { platformCommissionPercent: input.platformCommissionPercent }
+          : {}),
+        ...(input.credentialExpiryWarningDays !== undefined
+          ? { credentialExpiryWarningDays: input.credentialExpiryWarningDays }
+          : {}),
+        ...(input.cancelFullRefundHours !== undefined
+          ? { cancelFullRefundHours: input.cancelFullRefundHours }
+          : {}),
+        ...(input.cancelPartialRefundHours !== undefined
+          ? { cancelPartialRefundHours: input.cancelPartialRefundHours }
+          : {}),
+        ...(input.cancelPartialRefundPercent !== undefined
+          ? { cancelPartialRefundPercent: input.cancelPartialRefundPercent }
+          : {}),
+        ...(input.rescheduleCutoffHours !== undefined
+          ? { rescheduleCutoffHours: input.rescheduleCutoffHours }
+          : {}),
+        ...(input.maxReschedulesPerBooking !== undefined
+          ? { maxReschedulesPerBooking: input.maxReschedulesPerBooking }
+          : {}),
+        ...(input.supplierLegalName !== undefined
+          ? { supplierLegalName: input.supplierLegalName }
+          : {}),
+        ...(input.supplierGstin !== undefined
+          ? { supplierGstin: input.supplierGstin.toUpperCase() }
+          : {}),
+        ...(input.supplierAddress !== undefined
+          ? { supplierAddress: input.supplierAddress }
+          : {}),
+        ...(input.supplierState !== undefined
+          ? { supplierState: input.supplierState }
+          : {}),
+        ...(input.supplierStateCode !== undefined
+          ? { supplierStateCode: input.supplierStateCode }
+          : {}),
+        ...(input.defaultGstPercent !== undefined
+          ? { defaultGstPercent: input.defaultGstPercent }
+          : {}),
       },
       $setOnInsert: { key: 'default' },
     },
@@ -167,6 +262,19 @@ export async function putSettings(input: {
     visitLengthMinutes: doc!.visitLengthMinutes,
     areas: doc!.areas ?? [],
     bookingHoursNote: doc!.bookingHoursNote,
+    platformCommissionPercent: doc!.platformCommissionPercent ?? 15,
+    credentialExpiryWarningDays: doc!.credentialExpiryWarningDays ?? 30,
+    cancelFullRefundHours: doc!.cancelFullRefundHours ?? 24,
+    cancelPartialRefundHours: doc!.cancelPartialRefundHours ?? 6,
+    cancelPartialRefundPercent: doc!.cancelPartialRefundPercent ?? 50,
+    rescheduleCutoffHours: doc!.rescheduleCutoffHours ?? 6,
+    maxReschedulesPerBooking: doc!.maxReschedulesPerBooking ?? 2,
+    supplierLegalName: doc!.supplierLegalName ?? 'HealthHome Cares',
+    supplierGstin: doc!.supplierGstin ?? '',
+    supplierAddress: doc!.supplierAddress ?? '',
+    supplierState: doc!.supplierState ?? 'Delhi',
+    supplierStateCode: doc!.supplierStateCode ?? '07',
+    defaultGstPercent: doc!.defaultGstPercent ?? 18,
   }
 }
 
@@ -189,6 +297,7 @@ function serializeBooking(b: InstanceType<typeof Booking>) {
     addressLine: b.addressLine ?? undefined,
     accountUserId: String(b.accountUserId),
     patientProfileId: String(b.patientProfileId),
+    allowedNextStatuses: allowedNextBookingStatuses(b.status),
     timeline: b.timeline,
     createdAt: (b as { createdAt?: Date }).createdAt?.toISOString?.(),
   }
@@ -227,9 +336,8 @@ export async function getBooking(id: string) {
 export async function cancelBooking(id: string, adminUserId: string, reason?: string) {
   const b = await Booking.findById(id)
   if (!b) throw new ApiError(404, 'Booking not found', { code: 'BOOKING_NOT_FOUND' })
-  if (['Completed', 'Cancelled', 'Expired'].includes(b.status)) {
-    throw new ApiError(409, 'Booking cannot be cancelled', { code: 'BOOKING_NOT_CANCELLABLE' })
-  }
+  assertBookingTransition(b.status, 'Cancelled')
+  const before = b.status
   b.status = 'Cancelled'
   const why = reason?.trim() || 'Cancelled by admin'
   b.cancelReason = why
@@ -239,12 +347,18 @@ export async function cancelBooking(id: string, adminUserId: string, reason?: st
     note: `${why} (cancel ≠ automatic refund)`,
   })
   await b.save()
+  await releaseInterval({
+    professionalId: b.professionalId,
+    scheduledDate: b.scheduledDate,
+    bookingId: String(b._id),
+  })
   await AuditLog.create({
     actorUserId: adminUserId,
     actorRole: 'admin',
     action: 'booking.cancel',
     entityType: 'Booking',
     entityId: String(b._id),
+    before: { status: before },
     after: { status: 'Cancelled', reason },
   })
   return serializeBooking(b)
@@ -257,16 +371,23 @@ export async function setBookingStatus(id: string, status: string, adminUserId: 
   }
   const b = await Booking.findById(id)
   if (!b) throw new ApiError(404, 'Booking not found', { code: 'BOOKING_NOT_FOUND' })
-  b.status = status as (typeof allowed)[number]
-  b.timeline.push({ at: new Date(), status, note: `Admin set status to ${status}` })
+  const next = status as (typeof allowed)[number]
+  assertBookingTransition(b.status, next)
+  const before = b.status
+  b.status = next
+  b.timeline.push({ at: new Date(), status: next, note: `Admin set status to ${next}` })
   await b.save()
+  if (next === 'Completed') {
+    await accruePayoutForCompletedBooking(String(b._id)).catch(() => undefined)
+  }
   await AuditLog.create({
     actorUserId: adminUserId,
     actorRole: 'admin',
     action: 'booking.status',
     entityType: 'Booking',
     entityId: String(b._id),
-    after: { status },
+    before: { status: before },
+    after: { status: next },
   })
   return serializeBooking(b)
 }
@@ -324,17 +445,30 @@ export function emptyFinanceCollection(kind: 'invoices' | 'payouts') {
   }
 }
 
-export async function listAudit(limit = 100) {
-  const rows = await AuditLog.find().sort({ createdAt: -1 }).limit(Math.min(limit, 200))
-  return rows.map((r) => ({
-    id: String(r._id),
-    actorUserId: String(r.actorUserId),
-    actorRole: r.actorRole,
-    action: r.action,
-    entityType: r.entityType,
-    entityId: r.entityId,
-    createdAt: (r as { createdAt?: Date }).createdAt?.toISOString?.(),
-  }))
+export async function listAudit(input: { page?: number; limit?: number } = {}) {
+  const page = Math.max(input.page ?? 1, 1)
+  const limit = Math.min(Math.max(input.limit ?? 50, 1), 200)
+  const [rows, total] = await Promise.all([
+    AuditLog.find()
+      .sort({ createdAt: -1 })
+      .skip((page - 1) * limit)
+      .limit(limit),
+    AuditLog.countDocuments({}),
+  ])
+  return {
+    items: rows.map((r) => ({
+      id: String(r._id),
+      actorUserId: String(r.actorUserId),
+      actorRole: r.actorRole,
+      action: r.action,
+      entityType: r.entityType,
+      entityId: r.entityId,
+      createdAt: (r as { createdAt?: Date }).createdAt?.toISOString?.(),
+    })),
+    page,
+    limit,
+    total,
+  }
 }
 
 export function accessMatrix() {
@@ -426,9 +560,28 @@ export async function deleteDiscount(id: string) {
   return { ok: true }
 }
 
-export async function listEquipmentOrders() {
-  const rows = await EquipmentOrder.find().sort({ createdAt: -1 }).limit(100)
-  return rows.map(serializeEquipmentOrder)
+export async function listEquipmentOrders(input: {
+  page?: number
+  limit?: number
+  status?: string
+} = {}) {
+  const page = Math.max(input.page ?? 1, 1)
+  const limit = Math.min(Math.max(input.limit ?? 50, 1), 100)
+  const filter: Record<string, unknown> = {}
+  if (input.status) filter.fulfillmentStatus = input.status
+  const [rows, total] = await Promise.all([
+    EquipmentOrder.find(filter)
+      .sort({ createdAt: -1 })
+      .skip((page - 1) * limit)
+      .limit(limit),
+    EquipmentOrder.countDocuments(filter),
+  ])
+  return {
+    items: rows.map(serializeEquipmentOrder),
+    page,
+    limit,
+    total,
+  }
 }
 
 export async function getEquipmentOrder(id: string) {

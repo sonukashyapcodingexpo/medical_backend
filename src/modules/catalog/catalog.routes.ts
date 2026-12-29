@@ -5,12 +5,14 @@ import { successResponse } from '../../utils/ApiResponse.js'
 import { validate } from '../../utils/validate.js'
 import * as reviewService from '../reviews/review.service.js'
 import * as catalogController from './catalog.controller.js'
+import * as catalogService from './catalog.service.js'
 import {
   equipmentIdParamsSchema,
   listEquipmentQuerySchema,
   listProfessionalsQuerySchema,
   listServicesQuerySchema,
   professionalIdParamsSchema,
+  serviceIdParamsSchema,
 } from './catalog.schemas.js'
 
 export const catalogRouter = Router()
@@ -23,6 +25,11 @@ catalogRouter.get(
   catalogController.listServices,
 )
 catalogRouter.get(
+  '/services/:id',
+  validate(serviceIdParamsSchema, 'params'),
+  catalogController.getService,
+)
+catalogRouter.get(
   '/professionals',
   validate(listProfessionalsQuerySchema, 'query'),
   catalogController.listProfessionals,
@@ -31,6 +38,15 @@ catalogRouter.get(
   '/professionals/:id',
   validate(professionalIdParamsSchema, 'params'),
   catalogController.getProfessional,
+)
+catalogRouter.get(
+  '/professionals/:id/slots',
+  validate(professionalIdParamsSchema, 'params'),
+  asyncHandler(async (req, res) => {
+    const date = typeof req.query.date === 'string' ? req.query.date.trim() : ''
+    const data = await catalogService.getProfessionalAvailableSlots(String(req.params.id), date)
+    res.status(200).json(successResponse(data, 'OK'))
+  }),
 )
 catalogRouter.get(
   '/professionals/:id/reviews',

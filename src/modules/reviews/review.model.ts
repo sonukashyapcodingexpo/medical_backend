@@ -9,7 +9,6 @@ const reviewSchema = new Schema(
       ref: 'Booking',
       required: true,
       unique: true,
-      index: true,
     },
     accountUserId: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
     professionalId: { type: String, required: true, index: true },

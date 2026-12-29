@@ -5,6 +5,13 @@ import { createApp } from '../src/app.js'
 import { connectDb, disconnectDb } from '../src/config/db.js'
 import { env } from '../src/config/env.js'
 import { seedCatalog } from '../src/modules/catalog/catalog.service.js'
+import {
+  catalogItemSeedDocs,
+  equipmentSeedDocs,
+  nursingProcedureSeedDocs,
+  physioSessionSeedDocs,
+  professionalSeedDocs,
+} from '../src/modules/catalog/seed.data.js'
 
 describe('Phase 1 public catalog', () => {
   let mongo: MongoMemoryServer
@@ -25,7 +32,11 @@ describe('Phase 1 public catalog', () => {
     const res = await request(app).get(`${env.API_PREFIX}/catalog/services`)
     expect(res.status).toBe(200)
     expect(res.body.success).toBe(true)
-    expect(res.body.meta.total).toBe(7)
+    const expectedServices =
+      catalogItemSeedDocs.length +
+      nursingProcedureSeedDocs.length +
+      physioSessionSeedDocs.length
+    expect(res.body.meta.total).toBe(expectedServices)
     const ids = res.body.data.map((s: { id: string }) => s.id)
     expect(ids).toContain('doctors')
     expect(ids).toContain('equipment')
@@ -34,7 +45,7 @@ describe('Phase 1 public catalog', () => {
   it('lists professionals and returns profile by id', async () => {
     const list = await request(app).get(`${env.API_PREFIX}/catalog/professionals`)
     expect(list.status).toBe(200)
-    expect(list.body.meta.total).toBe(6)
+    expect(list.body.meta.total).toBe(professionalSeedDocs.length)
 
     const rajesh = list.body.data.find((p: { id: string }) => p.id === 'rajesh')
     expect(rajesh).toBeTruthy()
@@ -60,7 +71,7 @@ describe('Phase 1 public catalog', () => {
   it('lists equipment with website rental ladders in paise', async () => {
     const list = await request(app).get(`${env.API_PREFIX}/catalog/equipment`)
     expect(list.status).toBe(200)
-    expect(list.body.meta.total).toBe(6)
+    expect(list.body.meta.total).toBe(equipmentSeedDocs.length)
 
     const bed = await request(app).get(`${env.API_PREFIX}/catalog/equipment/hospital-bed`)
     expect(bed.status).toBe(200)

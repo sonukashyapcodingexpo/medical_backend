@@ -3,6 +3,7 @@ import { connectDb, disconnectDb } from './config/db.js'
 import { env } from './config/env.js'
 import { logger } from './config/logger.js'
 import { initSentry } from './config/sentry.js'
+import { startBackgroundScheduler } from './modules/jobs/scheduledJobs.service.js'
 
 async function main() {
   initSentry()
@@ -21,11 +22,17 @@ async function main() {
     )
   })
 
+  const stopScheduler =
+    env.isTest || process.env.ENABLE_SCHEDULER === 'false'
+      ? () => undefined
+      : startBackgroundScheduler()
+
   let shuttingDown = false
 
   const shutdown = async (signal: string) => {
     if (shuttingDown) return
     shuttingDown = true
+    stopScheduler()
     logger.info({ signal }, 'Shutting down')
 
     server.close(async (closeError) => {

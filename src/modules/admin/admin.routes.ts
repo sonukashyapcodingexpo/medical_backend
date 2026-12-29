@@ -11,6 +11,7 @@ import {
   runSendRemindersJob,
 } from '../jobs/scheduledJobs.service.js'
 import * as refundService from '../payments/refund.service.js'
+import * as financeService from '../finance/finance.service.js'
 import * as ops from './adminOps.service.js'
 
 const assignSchema = z.object({
@@ -32,7 +33,11 @@ adminRouter.get(
   '/users',
   asyncHandler(async (req, res) => {
     const q = typeof req.query.q === 'string' ? req.query.q : undefined
-    res.status(200).json(successResponse(await ops.listUsers(q), 'OK'))
+    const page = req.query.page ? Number(req.query.page) : 1
+    const limit = req.query.limit ? Number(req.query.limit) : 50
+    res
+      .status(200)
+      .json(successResponse(await ops.listUsers(q, page, limit), 'OK'))
   }),
 )
 
@@ -40,14 +45,20 @@ adminRouter.get(
   '/patients',
   asyncHandler(async (req, res) => {
     const q = typeof req.query.q === 'string' ? req.query.q : undefined
-    res.status(200).json(successResponse(await ops.listPatients(q), 'OK'))
+    const page = req.query.page ? Number(req.query.page) : 1
+    const limit = req.query.limit ? Number(req.query.limit) : 50
+    res
+      .status(200)
+      .json(successResponse(await ops.listPatients(q, page, limit), 'OK'))
   }),
 )
 
 adminRouter.get(
   '/patients/:id',
   asyncHandler(async (req, res) => {
-    res.status(200).json(successResponse(await ops.getPatient(String(req.params.id)), 'OK'))
+    res
+      .status(200)
+      .json(successResponse(await ops.getPatient(String(req.params.id)), 'OK'))
   }),
 )
 
@@ -67,10 +78,25 @@ adminRouter.put(
       visitLengthMinutes: z.number().int().min(5).max(180).optional(),
       areas: z.array(z.string()).optional(),
       bookingHoursNote: z.string().max(500).optional(),
+      platformCommissionPercent: z.number().min(0).max(100).optional(),
+      credentialExpiryWarningDays: z.number().int().min(1).max(180).optional(),
+      cancelFullRefundHours: z.number().min(0).max(720).optional(),
+      cancelPartialRefundHours: z.number().min(0).max(720).optional(),
+      cancelPartialRefundPercent: z.number().min(0).max(100).optional(),
+      rescheduleCutoffHours: z.number().min(0).max(720).optional(),
+      maxReschedulesPerBooking: z.number().int().min(0).max(20).optional(),
+      supplierLegalName: z.string().trim().max(160).optional(),
+      supplierGstin: z.string().trim().max(20).optional(),
+      supplierAddress: z.string().trim().max(400).optional(),
+      supplierState: z.string().trim().max(80).optional(),
+      supplierStateCode: z.string().trim().max(4).optional(),
+      defaultGstPercent: z.number().min(0).max(28).optional(),
     }),
   ),
   asyncHandler(async (req, res) => {
-    res.status(200).json(successResponse(await ops.putSettings(req.body), 'Settings saved'))
+    res
+      .status(200)
+      .json(successResponse(await ops.putSettings(req.body), 'Settings saved'))
   }),
 )
 
@@ -78,7 +104,8 @@ adminRouter.get(
   '/bookings',
   asyncHandler(async (req, res) => {
     const result = await ops.listBookings({
-      status: typeof req.query.status === 'string' ? req.query.status : undefined,
+      status:
+        typeof req.query.status === 'string' ? req.query.status : undefined,
       q: typeof req.query.q === 'string' ? req.query.q : undefined,
       page: req.query.page ? Number(req.query.page) : undefined,
       limit: req.query.limit ? Number(req.query.limit) : undefined,
@@ -90,7 +117,9 @@ adminRouter.get(
 adminRouter.get(
   '/bookings/:id',
   asyncHandler(async (req, res) => {
-    res.status(200).json(successResponse(await ops.getBooking(String(req.params.id)), 'OK'))
+    res
+      .status(200)
+      .json(successResponse(await ops.getBooking(String(req.params.id)), 'OK'))
   }),
 )
 
@@ -98,7 +127,11 @@ adminRouter.post(
   '/bookings/:id/cancel',
   validate(z.object({ reason: z.string().max(500).optional() })),
   asyncHandler(async (req, res) => {
-    const row = await ops.cancelBooking(String(req.params.id), req.user!.id, req.body.reason)
+    const row = await ops.cancelBooking(
+      String(req.params.id),
+      req.user!.id,
+      req.body.reason,
+    )
     res.status(200).json(successResponse(row, 'Booking cancelled'))
   }),
 )
@@ -107,7 +140,11 @@ adminRouter.post(
   '/bookings/:id/status',
   validate(z.object({ status: z.enum(['Upcoming', 'Active', 'Completed']) })),
   asyncHandler(async (req, res) => {
-    const row = await ops.setBookingStatus(String(req.params.id), req.body.status, req.user!.id)
+    const row = await ops.setBookingStatus(
+      String(req.params.id),
+      req.body.status,
+      req.user!.id,
+    )
     res.status(200).json(successResponse(row, 'Status updated'))
   }),
 )
@@ -141,8 +178,21 @@ adminRouter.post(
 
 adminRouter.get(
   '/equipment/orders',
-  asyncHandler(async (_req, res) => {
-    res.status(200).json(successResponse(await ops.listEquipmentOrders(), 'OK'))
+  asyncHandler(async (req, res) => {
+    const page = req.query.page ? Number(req.query.page) : 1
+    const limit = req.query.limit ? Number(req.query.limit) : 50
+    const status =
+      typeof req.query.status === 'string' && req.query.status.trim()
+        ? req.query.status.trim()
+        : undefined
+    res
+      .status(200)
+      .json(
+        successResponse(
+          await ops.listEquipmentOrders({ page, limit, status }),
+          'OK',
+        ),
+      )
   }),
 )
 
@@ -151,7 +201,12 @@ adminRouter.get(
   asyncHandler(async (req, res) => {
     res
       .status(200)
-      .json(successResponse(await ops.getEquipmentOrder(String(req.params.id)), 'OK'))
+      .json(
+        successResponse(
+          await ops.getEquipmentOrder(String(req.params.id)),
+          'OK',
+        ),
+      )
   }),
 )
 
@@ -159,7 +214,13 @@ adminRouter.post(
   '/equipment/orders/:id/status',
   validate(
     z.object({
-      status: z.enum(['scheduled', 'packed', 'out_for_delivery', 'delivered', 'cancelled']),
+      status: z.enum([
+        'scheduled',
+        'packed',
+        'out_for_delivery',
+        'delivered',
+        'cancelled',
+      ]),
     }),
   ),
   asyncHandler(async (req, res) => {
@@ -188,15 +249,77 @@ adminRouter.get(
 
 adminRouter.get(
   '/finance/invoices',
-  asyncHandler(async (_req, res) => {
-    res.status(200).json(successResponse(ops.emptyFinanceCollection('invoices'), 'OK'))
+  asyncHandler(async (req, res) => {
+    const page = req.query.page ? Number(req.query.page) : 1
+    const limit = req.query.limit ? Number(req.query.limit) : 50
+    res
+      .status(200)
+      .json(
+        successResponse(
+          await financeService.listInvoices({ page, limit }),
+          'OK',
+        ),
+      )
+  }),
+)
+
+adminRouter.get(
+  '/finance/invoices/:id',
+  asyncHandler(async (req, res) => {
+    res
+      .status(200)
+      .json(
+        successResponse(
+          await financeService.getInvoiceDetail(String(req.params.id)),
+          'OK',
+        ),
+      )
   }),
 )
 
 adminRouter.get(
   '/finance/payouts',
-  asyncHandler(async (_req, res) => {
-    res.status(200).json(successResponse(ops.emptyFinanceCollection('payouts'), 'OK'))
+  asyncHandler(async (req, res) => {
+    const page = req.query.page ? Number(req.query.page) : 1
+    const limit = req.query.limit ? Number(req.query.limit) : 50
+    const status =
+      typeof req.query.status === 'string' && req.query.status.trim()
+        ? req.query.status.trim()
+        : undefined
+    const professionalId =
+      typeof req.query.professionalId === 'string' &&
+      req.query.professionalId.trim()
+        ? req.query.professionalId.trim()
+        : undefined
+    res.status(200).json(
+      successResponse(
+        await financeService.listPayouts({
+          page,
+          limit,
+          status,
+          professionalId,
+        }),
+        'OK',
+      ),
+    )
+  }),
+)
+
+adminRouter.post(
+  '/finance/payouts/:id/settle',
+  validate(
+    z.object({
+      reference: z.string().trim().max(120).optional(),
+      note: z.string().trim().max(500).optional(),
+    }),
+  ),
+  asyncHandler(async (req, res) => {
+    const settled = await financeService.settlePayout(
+      String(req.params.id),
+      req.user!.id,
+      req.body,
+    )
+    res.status(200).json(successResponse(settled, 'Payout settled'))
   }),
 )
 
@@ -219,7 +342,11 @@ adminRouter.post(
     }),
   ),
   asyncHandler(async (req, res) => {
-    res.status(201).json(successResponse(await ops.createDiscount(req.body), 'Discount created'))
+    res
+      .status(201)
+      .json(
+        successResponse(await ops.createDiscount(req.body), 'Discount created'),
+      )
   }),
 )
 
@@ -235,7 +362,12 @@ adminRouter.patch(
   asyncHandler(async (req, res) => {
     res
       .status(200)
-      .json(successResponse(await ops.patchDiscount(String(req.params.id), req.body), 'Updated'))
+      .json(
+        successResponse(
+          await ops.patchDiscount(String(req.params.id), req.body),
+          'Updated',
+        ),
+      )
   }),
 )
 
@@ -244,15 +376,23 @@ adminRouter.delete(
   asyncHandler(async (req, res) => {
     res
       .status(200)
-      .json(successResponse(await ops.deleteDiscount(String(req.params.id)), 'Deleted'))
+      .json(
+        successResponse(
+          await ops.deleteDiscount(String(req.params.id)),
+          'Deleted',
+        ),
+      )
   }),
 )
 
 adminRouter.get(
   '/audit',
   asyncHandler(async (req, res) => {
-    const limit = req.query.limit ? Number(req.query.limit) : 100
-    res.status(200).json(successResponse(await ops.listAudit(limit), 'OK'))
+    const page = req.query.page ? Number(req.query.page) : 1
+    const limit = req.query.limit ? Number(req.query.limit) : 50
+    res
+      .status(200)
+      .json(successResponse(await ops.listAudit({ page, limit }), 'OK'))
   }),
 )
 
@@ -267,7 +407,14 @@ adminRouter.post(
   '/jobs/expire-reservations',
   asyncHandler(async (_req, res) => {
     const locked = await runExpireReservationsJob()
-    res.status(200).json(successResponse(locked, locked.skipped ? 'Skipped' : 'Expired reservations'))
+    res
+      .status(200)
+      .json(
+        successResponse(
+          locked,
+          locked.skipped ? 'Skipped' : 'Expired reservations',
+        ),
+      )
   }),
 )
 
@@ -275,7 +422,14 @@ adminRouter.post(
   '/jobs/send-reminders',
   asyncHandler(async (_req, res) => {
     const locked = await runSendRemindersJob()
-    res.status(200).json(successResponse(locked, locked.skipped ? 'Skipped' : 'Reminders enqueued'))
+    res
+      .status(200)
+      .json(
+        successResponse(
+          locked,
+          locked.skipped ? 'Skipped' : 'Reminders enqueued',
+        ),
+      )
   }),
 )
 
@@ -283,7 +437,14 @@ adminRouter.post(
   '/jobs/flag-expired-credentials',
   asyncHandler(async (_req, res) => {
     const locked = await runFlagExpiredCredentialsJob()
-    res.status(200).json(successResponse(locked, locked.skipped ? 'Skipped' : 'Credential scan done'))
+    res
+      .status(200)
+      .json(
+        successResponse(
+          locked,
+          locked.skipped ? 'Skipped' : 'Credential scan done',
+        ),
+      )
   }),
 )
 
@@ -312,7 +473,8 @@ adminRouter.post(
 adminRouter.get(
   '/refunds',
   asyncHandler(async (req, res) => {
-    const paymentId = typeof req.query.paymentId === 'string' ? req.query.paymentId : undefined
+    const paymentId =
+      typeof req.query.paymentId === 'string' ? req.query.paymentId : undefined
     const items = await refundService.listRefunds(paymentId)
     res.status(200).json(successResponse(items, 'OK'))
   }),

@@ -23,7 +23,8 @@ export function buildAgoraRtcToken(input: {
   uid: number
   ttlSeconds: number
 }): string {
-  const expire = Math.floor(Date.now() / 1000) + input.ttlSeconds
+  // AccessToken2 expects seconds from issuance, not a Unix timestamp.
+  const expire = input.ttlSeconds
   return RtcTokenBuilder.buildTokenWithUid(
     input.appId,
     input.appCertificate,

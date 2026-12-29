@@ -9,11 +9,17 @@ import { assertNoProfessionalPii } from '../src/modules/catalog/privacy.js'
 import { Professional } from '../src/modules/catalog/professional.model.js'
 import { User } from '../src/modules/auth/user.model.js'
 import { Booking } from '../src/modules/bookings/booking.model.js'
+import { Assignment } from '../src/modules/assignment/assignment.model.js'
 import { buildAgoraRtcToken } from '../src/modules/calls/agoraToken.js'
 import { createProviderIntent, verifyRazorpayWebhookSignature } from '../src/modules/payments/providers/paymentProvider.js'
 import { createUploadDescriptor } from '../src/modules/storage/objectStorage.js'
 import { initSentry, isSentryReady } from '../src/config/sentry.js'
 import { createHmac } from 'node:crypto'
+import { createRequire } from 'node:module'
+import { assertCallWindow } from '../src/modules/calls/callWindow.js'
+
+const requireAgora = createRequire(import.meta.url)
+const { AccessToken2 } = requireAgora('agora-token/src/AccessToken2.js')
 
 describe('Production phases A–F', () => {
   let mongo: MongoMemoryServer
@@ -62,14 +68,48 @@ describe('Production phases A–F', () => {
     })
     proUserId = pro.body.data.user.id
     await User.findByIdAndUpdate(proUserId, { $set: { role: 'professional' } })
-    await Professional.findByIdAndUpdate('priya', { $set: { accountUserId: proUserId } })
+    await Professional.findByIdAndUpdate('priya', {
+      $set: {
+        accountUserId: proUserId,
+        availability: [
+          'Sun',
+          'Mon',
+          'Tue',
+          'Wed',
+          'Thu',
+          'Fri',
+          'Sat',
+        ].map((day) => ({ day, from: '00:00', to: '23:59', isAvailable: true })),
+      },
+    })
+    await Professional.findByIdAndUpdate('rajesh', {
+      $set: {
+        availability: [
+          'Sun',
+          'Mon',
+          'Tue',
+          'Wed',
+          'Thu',
+          'Fri',
+          'Sat',
+        ].map((day) => ({ day, from: '00:00', to: '23:59', isAvailable: true })),
+      },
+    })
     const proLogin = await request(app).post(`${env.API_PREFIX}/auth/login`).send({
       email: 'dr-pro@example.com',
       password: 'secret12',
     })
     proToken = proLogin.body.data.tokens.accessToken
 
-    async function payBooking(kind: string, professionalId: string, mode: string, key: string, date: string) {
+    async function payBooking(
+      kind: string,
+      professionalId: string,
+      mode: string,
+      key: string,
+      date: string,
+      slotStart: string,
+      slotEnd: string,
+    ) {
       const created = await request(app)
         .post(`${env.API_PREFIX}/bookings`)
         .set('Authorization', `Bearer ${patientToken}`)
@@ -79,8 +119,8 @@ describe('Production phases A–F', () => {
           professionalId,
           patientProfileId,
           scheduledDate: date,
-          scheduledSlotStart: '09:00',
-          scheduledSlotEnd: '09:15',
+          scheduledSlotStart: slotStart,
+          scheduledSlotEnd: slotEnd,
           mode,
           serviceTitle: `${kind} session`,
         })
@@ -96,9 +136,16 @@ describe('Production phases A–F', () => {
       return created.body.data.id as string
     }
 
-    videoBookingId = await payBooking('video_consult', 'priya', 'video', 'prod-video-1', '2026-12-20')
-    onCallBookingId = await payBooking('on_call', 'rajesh', 'on_call', 'prod-oncall-1', '2026-12-21')
-    homeBookingId = await payBooking('doctor_home', 'priya', 'home', 'prod-home-1', '2026-12-22')
+    const todayInIndia = new Date(Date.now() + 5.5 * 60 * 60_000).toISOString().slice(0, 10)
+    const tomorrowInIndia = new Date(Date.now() + (24 + 5.5) * 60 * 60_000).toISOString().slice(0, 10)
+    videoBookingId = await payBooking('video_consult', 'priya', 'video', 'prod-video-1', tomorrowInIndia, '09:00', '10:00')
+    onCallBookingId = await payBooking('on_call', 'rajesh', 'on_call', 'prod-oncall-1', tomorrowInIndia, '10:00', '11:00')
+    homeBookingId = await payBooking('doctor_home', 'priya', 'home', 'prod-home-1', tomorrowInIndia, '11:00', '12:00')
+    // Move active call fixtures into today's India-time call window.
+    await Booking.updateMany(
+      { _id: { $in: [videoBookingId, onCallBookingId] } },
+      { $set: { scheduledDate: todayInIndia, scheduledSlotStart: '00:00', scheduledSlotEnd: '23:59' } },
+    )
   }, 120_000)
 
   afterAll(async () => {
@@ -156,6 +203,30 @@ describe('Production phases A–F', () => {
       expect(res.status).toBe(201)
     })
 
+    it('rejects a professional after the booking is reassigned', async () => {
+      const reassignment = await Assignment.create({
+        bookingId: videoBookingId,
+        professionalId: 'rajesh',
+        status: 'assigned',
+        model: 'platform',
+      })
+      await Booking.findByIdAndUpdate(videoBookingId, {
+        $set: { professionalId: 'rajesh', currentAssignmentId: reassignment._id },
+      })
+      try {
+        const res = await request(app)
+          .post(`${env.API_PREFIX}/calls/sessions`)
+          .set('Authorization', `Bearer ${proToken}`)
+          .send({ bookingId: videoBookingId })
+        expect(res.status).toBe(403)
+      } finally {
+        await Booking.findByIdAndUpdate(videoBookingId, {
+          $set: { professionalId: 'priya' },
+          $unset: { currentAssignmentId: 1 },
+        })
+      }
+    })
+
     it('rejects home visit for call session', async () => {
       const res = await request(app)
         .post(`${env.API_PREFIX}/calls/sessions`)
@@ -163,6 +234,31 @@ describe('Production phases A–F', () => {
         .send({ bookingId: homeBookingId })
       expect(res.status).toBe(400)
       expect(res.body.code).toBe('CALL_NOT_SUPPORTED')
+    })
+
+    it('ends a call and rejects a later join', async () => {
+      const joined = await request(app)
+        .post(`${env.API_PREFIX}/calls/sessions`)
+        .set('Authorization', `Bearer ${patientToken}`)
+        .send({ bookingId: videoBookingId })
+      const ended = await request(app)
+        .post(`${env.API_PREFIX}/calls/sessions/${joined.body.data.sessionId}/end`)
+        .set('Authorization', `Bearer ${patientToken}`)
+      expect(ended.status).toBe(200)
+      const denied = await request(app)
+        .get(`${env.API_PREFIX}/calls/sessions/${joined.body.data.sessionId}`)
+        .set('Authorization', `Bearer ${strangerToken}`)
+      expect(denied.status).toBe(403)
+      const status = await request(app)
+        .get(`${env.API_PREFIX}/calls/sessions/${joined.body.data.sessionId}`)
+        .set('Authorization', `Bearer ${proToken}`)
+      expect(status.body.data.ended).toBe(true)
+      const rejoin = await request(app)
+        .post(`${env.API_PREFIX}/calls/sessions`)
+        .set('Authorization', `Bearer ${patientToken}`)
+        .send({ bookingId: videoBookingId })
+      expect(rejoin.status).toBe(409)
+      expect(rejoin.body.code).toBe('CALL_ENDED')
     })
   })
 
@@ -177,6 +273,16 @@ describe('Production phases A–F', () => {
       })
       expect(token.length).toBeGreaterThan(20)
       expect(token.startsWith('007')).toBe(true)
+      const decoded = new AccessToken2('', '', 0, 0)
+      expect(decoded.from_string(token)).toBe(true)
+      expect(decoded.expire).toBe(600)
+    })
+
+    it('enforces the India-time booking window', () => {
+      const start = Date.parse('2026-12-28T09:00:00+05:30')
+      expect(() => assertCallWindow('2026-12-28', '09:00', '09:15', start)).not.toThrow()
+      expect(() => assertCallWindow('2026-12-28', '09:00', '09:15', start - 11 * 60_000)).toThrow()
+      expect(() => assertCallWindow('2026-12-28', '09:00', '09:15', start + 46 * 60_000)).toThrow()
     })
   })
 
@@ -219,6 +325,8 @@ describe('Production phases A–F', () => {
     it('mock intent still returns clientPayload', async () => {
       const booking = await Booking.findById(onCallBookingId)
       // create a fresh unpaid booking
+      const nextMon = new Date(Date.now() + 24 * 60 * 60_000)
+      while (nextMon.getUTCDay() !== 1) nextMon.setUTCDate(nextMon.getUTCDate() + 1)
       const created = await request(app)
         .post(`${env.API_PREFIX}/bookings`)
         .set('Authorization', `Bearer ${patientToken}`)
@@ -227,7 +335,7 @@ describe('Production phases A–F', () => {
           kind: 'video_consult',
           professionalId: 'amit',
           patientProfileId,
-          scheduledDate: '2026-12-23',
+          scheduledDate: nextMon.toISOString().slice(0, 10),
           scheduledSlotStart: '11:00',
           scheduledSlotEnd: '11:15',
           mode: 'video',
@@ -298,25 +406,31 @@ describe('Production phases A–F', () => {
 
   describe('Phase F — storage + sentry hooks', () => {
     it('issues mock upload URL without S3', async () => {
-      const res = await request(app)
-        .post(`${env.API_PREFIX}/storage/upload-url`)
-        .set('Authorization', `Bearer ${patientToken}`)
-        .send({
-          folder: 'applications',
-          fileName: 'reg.pdf',
-          mimeType: 'application/pdf',
-        })
-      expect(res.status).toBe(201)
-      expect(res.body.data.key).toContain('applications/')
-      expect(res.body.data.uploadUrl).toBeTruthy()
+      const prevProvider = env.STORAGE_PROVIDER
+      ;(env as { STORAGE_PROVIDER: string }).STORAGE_PROVIDER = 'mock'
+      try {
+        const res = await request(app)
+          .post(`${env.API_PREFIX}/storage/upload-url`)
+          .set('Authorization', `Bearer ${patientToken}`)
+          .send({
+            folder: 'applications',
+            fileName: 'reg.pdf',
+            mimeType: 'application/pdf',
+          })
+        expect(res.status).toBe(201)
+        expect(res.body.data.key).toContain('applications/')
+        expect(res.body.data.uploadUrl).toBeTruthy()
 
-      const local = createUploadDescriptor({
-        folder: 'reports',
-        fileName: 'a.pdf',
-        mimeType: 'application/pdf',
-        accountUserId: 'u1',
-      })
-      expect(local.provider).toBe('mock')
+        const local = createUploadDescriptor({
+          folder: 'reports',
+          fileName: 'a.pdf',
+          mimeType: 'application/pdf',
+          accountUserId: 'u1',
+        })
+        expect(local.provider).toBe('mock')
+      } finally {
+        ;(env as { STORAGE_PROVIDER: string }).STORAGE_PROVIDER = prevProvider
+      }
     })
 
     it('sentry init is safe without DSN', () => {

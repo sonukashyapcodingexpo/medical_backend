@@ -21,6 +21,7 @@ export const refreshBodySchema = z
 
 export const forgotBodySchema = z.object({
   email: z.string().trim().email().max(254),
+  audience: z.enum(['patient', 'admin']).optional(),
 })
 
 export const resetBodySchema = z.object({

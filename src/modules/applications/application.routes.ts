@@ -67,6 +67,7 @@ applicationsRouter.post(
       mimeType: z.string().min(1),
       originalBytes: z.number().int().positive(),
       storedBytes: z.number().int().positive(),
+      expiresAt: z.string().datetime().optional(),
     }),
   ),
   asyncHandler(async (req, res) => {
@@ -99,6 +100,33 @@ adminApplicationsRouter.get(
   asyncHandler(async (req, res) => {
     const app = await applicationService.getApplicationAdmin(String(req.params.id))
     res.status(200).json(successResponse(app, 'OK'))
+  }),
+)
+
+adminApplicationsRouter.get(
+  '/:id/documents',
+  asyncHandler(async (req, res) => {
+    const docs = await applicationService.listDocumentsAdmin(String(req.params.id))
+    res.status(200).json(successResponse(docs, 'OK'))
+  }),
+)
+
+adminApplicationsRouter.patch(
+  '/:id/documents/:documentId',
+  validate(
+    z.object({
+      verificationStatus: z.enum(['pending', 'verified', 'rejected']).optional(),
+      expiresAt: z.string().datetime().nullable().optional(),
+    }),
+  ),
+  asyncHandler(async (req, res) => {
+    const updated = await applicationService.updateDocumentAdmin(
+      req.user!.id,
+      String(req.params.id),
+      String(req.params.documentId),
+      req.body,
+    )
+    res.status(200).json(successResponse(updated, 'Document updated'))
   }),
 )
 

@@ -13,7 +13,9 @@ import { Specialty } from '../catalog/specialty.model.js'
 import { specialtyIdFromName } from '../catalog/specialty.seed.js'
 import { ensureDefaultSpecialties } from '../catalog/catalog.service.js'
 import { PRICE_STATUSES } from '../catalog/catalog.types.js'
+import { accruePayoutForCompletedBooking } from '../finance/finance.service.js'
 import { Booking } from '../bookings/booking.model.js'
+import { assertBookingTransition } from '../bookings/bookingTransitions.js'
 import { Review } from '../reviews/review.model.js'
 import { User } from '../auth/user.model.js'
 import {
@@ -76,10 +78,25 @@ catalogAdminRouter.get(
   '/services',
   asyncHandler(async (req, res) => {
     const category = typeof req.query.category === 'string' ? req.query.category : undefined
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : ''
+    const page = Math.max(Number(req.query.page) || 1, 1)
+    const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 200)
     const filter: Record<string, unknown> = {}
     if (category) filter.category = category
-    const items = await CatalogItem.find(filter).sort({ sort: 1, title: 1 }).limit(200)
-    res.status(200).json(successResponse(items.map((i) => i.toJSON()), 'OK'))
+    if (q) {
+      const re = new RegExp(q.slice(0, 80).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
+      filter.$or = [{ title: re }, { slug: re }]
+    }
+    const [items, total] = await Promise.all([
+      CatalogItem.find(filter)
+        .sort({ sort: 1, title: 1 })
+        .skip((page - 1) * limit)
+        .limit(limit),
+      CatalogItem.countDocuments(filter),
+    ])
+    res.status(200).json(
+      successResponse({ items: items.map((i) => i.toJSON()), page, limit, total }, 'OK'),
+    )
   }),
 )
 
@@ -137,9 +154,25 @@ catalogAdminRouter.post(
 
 catalogAdminRouter.get(
   '/professionals',
-  asyncHandler(async (_req, res) => {
-    const items = await Professional.find().sort({ name: 1 }).limit(200)
-    res.status(200).json(successResponse(items.map((i) => i.toJSON()), 'OK'))
+  asyncHandler(async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : ''
+    const page = Math.max(Number(req.query.page) || 1, 1)
+    const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 200)
+    const filter: Record<string, unknown> = {}
+    if (q) {
+      const re = new RegExp(q.slice(0, 80).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
+      filter.$or = [{ name: re }, { specialty: re }]
+    }
+    const [items, total] = await Promise.all([
+      Professional.find(filter)
+        .sort({ name: 1 })
+        .skip((page - 1) * limit)
+        .limit(limit),
+      Professional.countDocuments(filter),
+    ])
+    res.status(200).json(
+      successResponse({ items: items.map((i) => i.toJSON()), page, limit, total }, 'OK'),
+    )
   }),
 )
 
@@ -333,9 +366,25 @@ catalogAdminRouter.post(
 
 catalogAdminRouter.get(
   '/equipment',
-  asyncHandler(async (_req, res) => {
-    const items = await EquipmentProduct.find().sort({ name: 1 }).limit(200)
-    res.status(200).json(successResponse(items.map((i) => i.toJSON()), 'OK'))
+  asyncHandler(async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : ''
+    const page = Math.max(Number(req.query.page) || 1, 1)
+    const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 200)
+    const filter: Record<string, unknown> = {}
+    if (q) {
+      const re = new RegExp(q.slice(0, 80).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
+      filter.$or = [{ name: re }, { category: re }]
+    }
+    const [items, total] = await Promise.all([
+      EquipmentProduct.find(filter)
+        .sort({ name: 1 })
+        .skip((page - 1) * limit)
+        .limit(limit),
+      EquipmentProduct.countDocuments(filter),
+    ])
+    res.status(200).json(
+      successResponse({ items: items.map((i) => i.toJSON()), page, limit, total }, 'OK'),
+    )
   }),
 )
 
@@ -672,18 +721,19 @@ catalogAdminRouter.post(
   asyncHandler(async (req, res) => {
     const booking = await Booking.findById(String(req.params.id))
     if (!booking) throw new ApiError(404, 'Booking not found', { code: 'BOOKING_NOT_FOUND' })
-    if (!['Upcoming', 'Active'].includes(booking.status)) {
-      throw new ApiError(409, 'Booking cannot be completed', { code: 'BOOKING_NOT_COMPLETABLE' })
-    }
+    assertBookingTransition(booking.status, 'Completed')
+    const before = booking.status
     booking.status = 'Completed'
     booking.timeline.push({ at: new Date(), status: 'Completed', note: 'Admin completed' })
     await booking.save()
+    await accruePayoutForCompletedBooking(String(booking._id)).catch(() => undefined)
     await writeAudit({
       actorUserId: req.user!.id,
       actorRole: 'admin',
       action: 'booking.complete',
       entityType: 'Booking',
       entityId: String(booking._id),
+      before: { status: before },
       after: { status: 'Completed' },
       requestId: req.requestId,
       ip: req.ip,

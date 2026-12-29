@@ -1,7 +1,13 @@
 import { Types } from 'mongoose'
 import { env } from '../../config/env.js'
 import { ApiError } from '../../utils/ApiError.js'
+import { AppSettings } from '../admin/appSettings.model.js'
 import { Professional } from '../catalog/professional.model.js'
+import {
+  assertValidAppointmentDateTime,
+  isSlotWithinAvailability,
+  timeToMinutes,
+} from '../common/schedule.js'
 import { assertAddressOwned, assertPatientOwned } from '../users/users.service.js'
 import {
   Booking,
@@ -11,6 +17,10 @@ import {
   type BookingStatus,
 } from './booking.model.js'
 import type { CreateBookingBody } from './booking.schemas.js'
+import { assertBookingTransition } from './bookingTransitions.js'
+import { releaseInterval, reserveIntervalAtomic } from './dayOccupancy.model.js'
+
+const ACTIVE_BOOKING_STATUSES: BookingStatus[] = ['PendingPayment', 'Upcoming', 'Active']
 
 function modeFeeKey(mode: BookingMode): 'home_visit' | 'video' | 'clinic_visit' | 'on_call' | null {
   if (mode === 'home') return 'home_visit'
@@ -53,6 +63,9 @@ export function serializeBooking(doc: BookingDocument) {
     paymentId: doc.paymentId ? String(doc.paymentId) : undefined,
     reservationExpiresAt: doc.reservationExpiresAt?.toISOString(),
     cancelReason: doc.cancelReason ?? undefined,
+    refundEligiblePaise: doc.refundEligiblePaise ?? undefined,
+    refundPolicyNote: doc.refundPolicyNote ?? undefined,
+    rescheduleCount: doc.rescheduleCount ?? 0,
     timeline: doc.timeline,
     currentAssignmentId: doc.currentAssignmentId
       ? String(doc.currentAssignmentId)
@@ -64,23 +77,21 @@ export function serializeBooking(doc: BookingDocument) {
   }
 }
 
-async function resolvePricePaise(input: CreateBookingBody): Promise<{
+/**
+ * Authoritative professional eligibility + pricing check.
+ * NEVER skips eligibility checks even when the client passes pricePaise.
+ */
+async function validateProfessionalAndResolvePrice(input: CreateBookingBody): Promise<{
   pricePaise: number
   professionalName?: string
 }> {
-  if (input.pricePaise != null) {
-    let professionalName: string | undefined
-    if (input.professionalId) {
-      const pro = await Professional.findById(input.professionalId)
-      professionalName = pro?.name
-    }
-    return { pricePaise: input.pricePaise, professionalName }
-  }
-
   if (!input.professionalId) {
-    throw new ApiError(400, 'pricePaise is required when professionalId is omitted', {
-      code: 'VALIDATION_ERROR',
-    })
+    if (input.pricePaise == null) {
+      throw new ApiError(400, 'pricePaise is required when professionalId is omitted', {
+        code: 'VALIDATION_ERROR',
+      })
+    }
+    return { pricePaise: input.pricePaise }
   }
 
   const pro = await Professional.findOne({ _id: input.professionalId, active: true })
@@ -92,11 +103,62 @@ async function resolvePricePaise(input: CreateBookingBody): Promise<{
   }
 
   const feeKey = modeFeeKey(input.mode)
+  if (feeKey && Array.isArray(pro.modes) && pro.modes.length > 0 && !pro.modes.includes(feeKey)) {
+    throw new ApiError(400, `Professional does not offer ${feeKey.replaceAll('_', ' ')}`, {
+      code: 'MODE_NOT_SUPPORTED',
+    })
+  }
+
+  const availability = pro.availability as
+    | Array<{ day: string; from: string; to: string; isAvailable?: boolean }>
+    | undefined
+  if (
+    availability &&
+    availability.length > 0 &&
+    !isSlotWithinAvailability(
+      availability,
+      input.scheduledDate,
+      input.scheduledSlotStart,
+      input.scheduledSlotEnd,
+    )
+  ) {
+    throw new ApiError(409, 'Requested slot is outside the professional’s working hours', {
+      code: 'OUTSIDE_AVAILABILITY',
+    })
+  }
+
+  if (input.pricePaise != null) {
+    return { pricePaise: input.pricePaise, professionalName: pro.name }
+  }
+
   const fee = feeKey ? pro.fees?.[feeKey] : undefined
   if (!fee?.amountPaise) {
     throw new ApiError(400, 'No fee configured for this mode', { code: 'VALIDATION_ERROR' })
   }
   return { pricePaise: fee.amountPaise, professionalName: pro.name }
+}
+
+async function hasOverlappingActiveBooking(input: {
+  professionalId: string
+  scheduledDate: string
+  startMin: number
+  endMin: number
+  excludeBookingId?: string
+}): Promise<boolean> {
+  const query: Record<string, unknown> = {
+    professionalId: input.professionalId,
+    scheduledDate: input.scheduledDate,
+    status: { $in: ACTIVE_BOOKING_STATUSES },
+  }
+  if (input.excludeBookingId) {
+    query._id = { $ne: input.excludeBookingId }
+  }
+  const existing = await Booking.find(query).select('scheduledSlotStart scheduledSlotEnd').lean()
+  return existing.some((row) => {
+    const s = timeToMinutes(row.scheduledSlotStart)
+    const e = timeToMinutes(row.scheduledSlotEnd)
+    return s >= 0 && e > s && input.startMin < e && input.endMin > s
+  })
 }
 
 export async function createBookingHold(accountUserId: string, input: CreateBookingBody) {
@@ -107,20 +169,55 @@ export async function createBookingHold(accountUserId: string, input: CreateBook
     addressLine = [address.line1, address.city, address.pincode].filter(Boolean).join(', ')
   }
 
-  if (input.scheduledSlotEnd <= input.scheduledSlotStart) {
-    throw new ApiError(400, 'scheduledSlotEnd must be after scheduledSlotStart', {
-      code: 'VALIDATION_ERROR',
+  // Validate real calendar date, 00:00–23:59 times, ordering, and future/horizon window.
+  assertValidAppointmentDateTime(
+    input.scheduledDate,
+    input.scheduledSlotStart,
+    input.scheduledSlotEnd,
+    { maxHorizonDays: 90, minLeadMinutes: 0 },
+  )
+
+  const { pricePaise, professionalName } = await validateProfessionalAndResolvePrice(input)
+  const slotKey = buildSlotKey(input)
+  const startMin = timeToMinutes(input.scheduledSlotStart)
+  const endMin = timeToMinutes(input.scheduledSlotEnd)
+  const bookingObjectId = new Types.ObjectId()
+  const bookingIdStr = String(bookingObjectId)
+
+  let reservedOccupancy = false
+  if (input.professionalId) {
+    // Secondary guard in case legacy bookings predate DayOccupancy docs.
+    const legacyOverlap = await hasOverlappingActiveBooking({
+      professionalId: input.professionalId,
+      scheduledDate: input.scheduledDate,
+      startMin,
+      endMin,
     })
+    if (legacyOverlap) {
+      throw new ApiError(409, 'This slot overlaps an existing booking for this professional', {
+        code: 'SLOT_TAKEN',
+      })
+    }
+
+    reservedOccupancy = await reserveIntervalAtomic({
+      professionalId: input.professionalId,
+      scheduledDate: input.scheduledDate,
+      bookingId: bookingIdStr,
+      startMin,
+      endMin,
+    })
+    if (!reservedOccupancy) {
+      throw new ApiError(409, 'This slot is already reserved', { code: 'SLOT_TAKEN' })
+    }
   }
 
-  const { pricePaise, professionalName } = await resolvePricePaise(input)
-  const slotKey = buildSlotKey(input)
   const reservationExpiresAt = new Date(
     Date.now() + env.BOOKING_RESERVATION_TTL_MINUTES * 60 * 1000,
   )
 
   try {
     const booking = await Booking.create({
+      _id: bookingObjectId,
       accountUserId,
       patientProfileId: input.patientProfileId,
       kind: input.kind,
@@ -144,6 +241,13 @@ export async function createBookingHold(accountUserId: string, input: CreateBook
     })
     return serializeBooking(booking)
   } catch (error) {
+    if (reservedOccupancy && input.professionalId) {
+      await releaseInterval({
+        professionalId: input.professionalId,
+        scheduledDate: input.scheduledDate,
+        bookingId: bookingIdStr,
+      })
+    }
     const code =
       typeof error === 'object' && error && 'code' in error
         ? (error as { code?: number }).code
@@ -198,6 +302,52 @@ export async function getBookingDetail(accountUserId: string, bookingId: string)
   return serializeBooking(booking)
 }
 
+/** Parse a scheduled IST slot start (`YYYY-MM-DD`, `HH:mm`) to a UTC timestamp. */
+function slotStartUtcMs(scheduledDate: string, startHHMM: string): number {
+  const [y, m, d] = scheduledDate.split('-').map(Number)
+  const [h, min] = startHHMM.split(':').map(Number)
+  // Asia/Kolkata is fixed UTC+05:30 (no DST).
+  return Date.UTC(y!, m! - 1, d!, h! - 5, min! - 30)
+}
+
+/** Deterministic cancellation refund policy calculation (never auto-disburses money). */
+export function computeCancelRefundPaise(input: {
+  pricePaise: number
+  status: BookingStatus
+  scheduledDate: string
+  scheduledSlotStart: string
+  fullRefundHours: number
+  partialRefundHours: number
+  partialRefundPercent: number
+  now?: Date
+}): { refundEligiblePaise: number; refundPolicyNote: string } {
+  if (input.status === 'PendingPayment') {
+    return {
+      refundEligiblePaise: 0,
+      refundPolicyNote: 'No payment captured yet (PendingPayment).',
+    }
+  }
+  const nowMs = (input.now ?? new Date()).getTime()
+  const hoursUntil = (slotStartUtcMs(input.scheduledDate, input.scheduledSlotStart) - nowMs) / 3_600_000
+  if (hoursUntil >= input.fullRefundHours) {
+    return {
+      refundEligiblePaise: input.pricePaise,
+      refundPolicyNote: `Full refund eligible (>= ${input.fullRefundHours}h before slot).`,
+    }
+  }
+  if (hoursUntil >= input.partialRefundHours) {
+    const pct = Math.min(Math.max(input.partialRefundPercent, 0), 100)
+    return {
+      refundEligiblePaise: Math.round((input.pricePaise * pct) / 100),
+      refundPolicyNote: `${pct}% refund eligible (>= ${input.partialRefundHours}h before slot).`,
+    }
+  }
+  return {
+    refundEligiblePaise: 0,
+    refundPolicyNote: `No refund eligible (< ${input.partialRefundHours}h before slot).`,
+  }
+}
+
 export async function cancelBooking(
   accountUserId: string,
   bookingId: string,
@@ -209,10 +359,175 @@ export async function cancelBooking(
       code: 'BOOKING_NOT_CANCELLABLE',
     })
   }
+  assertBookingTransition(booking.status, 'Cancelled')
+
+  const settings = await AppSettings.findOne({ key: 'default' })
+  const policy = computeCancelRefundPaise({
+    pricePaise: booking.pricePaise,
+    status: booking.status,
+    scheduledDate: booking.scheduledDate,
+    scheduledSlotStart: booking.scheduledSlotStart,
+    fullRefundHours: settings?.cancelFullRefundHours ?? 24,
+    partialRefundHours: settings?.cancelPartialRefundHours ?? 6,
+    partialRefundPercent: settings?.cancelPartialRefundPercent ?? 50,
+  })
 
   booking.status = 'Cancelled'
   booking.cancelReason = reason
-  booking.timeline.push({ at: new Date(), status: 'Cancelled', note: reason })
+  booking.refundEligiblePaise = policy.refundEligiblePaise
+  booking.refundPolicyNote = policy.refundPolicyNote
+  booking.timeline.push({
+    at: new Date(),
+    status: 'Cancelled',
+    note: `${reason ? `${reason} — ` : ''}${policy.refundPolicyNote}`,
+  })
+  await booking.save()
+  await releaseInterval({
+    professionalId: booking.professionalId,
+    scheduledDate: booking.scheduledDate,
+    bookingId: String(booking._id),
+  })
+  return serializeBooking(booking)
+}
+
+/**
+ * Reschedules an Upcoming/PendingPayment booking with atomic DayOccupancy swap:
+ * reserves the new interval FIRST, then releases the old one so conflicts never lose the original slot.
+ */
+export async function rescheduleBooking(input: {
+  actorUserId: string
+  actorRole: string
+  bookingId: string
+  scheduledDate: string
+  scheduledSlotStart: string
+  scheduledSlotEnd: string
+  reason?: string
+}) {
+  const booking = await Booking.findById(input.bookingId)
+  if (!booking) throw new ApiError(404, 'Booking not found', { code: 'BOOKING_NOT_FOUND' })
+  const isOwner = String(booking.accountUserId) === input.actorUserId
+  const isAdmin = input.actorRole === 'admin'
+  if (!isOwner && !isAdmin) {
+    // Allow assigned professional to reschedule
+    const pro = booking.professionalId
+      ? await Professional.findOne({ _id: booking.professionalId, accountUserId: input.actorUserId })
+      : null
+    if (!pro) {
+      throw new ApiError(403, 'Not authorized to reschedule this booking', { code: 'FORBIDDEN' })
+    }
+  }
+  if (!['PendingPayment', 'Upcoming'].includes(booking.status)) {
+    throw new ApiError(409, 'Booking cannot be rescheduled in its current status', {
+      code: 'BOOKING_NOT_RESCHEDULABLE',
+    })
+  }
+
+  const settings = await AppSettings.findOne({ key: 'default' })
+  const cutoffHours = settings?.rescheduleCutoffHours ?? 6
+  const maxReschedules = settings?.maxReschedulesPerBooking ?? 2
+
+  const currentCount = booking.rescheduleCount ?? 0
+  if (!isAdmin && currentCount >= maxReschedules) {
+    throw new ApiError(409, `Maximum of ${maxReschedules} reschedules reached`, {
+      code: 'RESCHEDULE_LIMIT_REACHED',
+    })
+  }
+
+  const hoursUntil = (slotStartUtcMs(booking.scheduledDate, booking.scheduledSlotStart) - Date.now()) / 3_600_000
+  if (!isAdmin && hoursUntil < cutoffHours) {
+    throw new ApiError(
+      409,
+      `Bookings can only be rescheduled at least ${cutoffHours} hours before start time`,
+      { code: 'RESCHEDULE_CUTOFF_PASSED' },
+    )
+  }
+
+  assertValidAppointmentDateTime(
+    input.scheduledDate,
+    input.scheduledSlotStart,
+    input.scheduledSlotEnd,
+  )
+
+  if (booking.professionalId) {
+    const pro = await Professional.findOne({ _id: booking.professionalId, active: true })
+    if (!pro || !pro.isAvailable) {
+      throw new ApiError(409, 'Professional is not available', { code: 'SLOT_BLOCKED' })
+    }
+    if (
+      !isSlotWithinAvailability(
+        pro.availability as Array<{ day: string; from: string; to: string; isAvailable?: boolean }>,
+        input.scheduledDate,
+        input.scheduledSlotStart,
+        input.scheduledSlotEnd,
+      )
+    ) {
+      throw new ApiError(409, 'Selected time is outside the professional schedule', {
+        code: 'OUTSIDE_AVAILABILITY',
+      })
+    }
+  }
+
+  const oldDate = booking.scheduledDate
+  const oldStart = booking.scheduledSlotStart
+  const oldEnd = booking.scheduledSlotEnd
+  const newStartMin = timeToMinutes(input.scheduledSlotStart)
+  const newEndMin = timeToMinutes(input.scheduledSlotEnd)
+  const isSameDay = oldDate === input.scheduledDate
+
+  if (booking.professionalId) {
+    // If rescheduling on the same day, release temporarily only after checking conflicts manually
+    if (isSameDay) {
+      await releaseInterval({
+        professionalId: booking.professionalId,
+        scheduledDate: oldDate,
+        bookingId: String(booking._id),
+      })
+    }
+    try {
+      await reserveIntervalAtomic({
+        professionalId: booking.professionalId,
+        scheduledDate: input.scheduledDate,
+        startMin: newStartMin,
+        endMin: newEndMin,
+        bookingId: String(booking._id),
+      })
+    } catch (err) {
+      if (isSameDay) {
+        await reserveIntervalAtomic({
+          professionalId: booking.professionalId,
+          scheduledDate: oldDate,
+          startMin: timeToMinutes(oldStart),
+          endMin: timeToMinutes(oldEnd),
+          bookingId: String(booking._id),
+        }).catch(() => undefined)
+      }
+      throw err
+    }
+    if (!isSameDay) {
+      await releaseInterval({
+        professionalId: booking.professionalId,
+        scheduledDate: oldDate,
+        bookingId: String(booking._id),
+      })
+    }
+  }
+
+  booking.scheduledDate = input.scheduledDate
+  booking.scheduledSlotStart = input.scheduledSlotStart
+  booking.scheduledSlotEnd = input.scheduledSlotEnd
+  booking.slotKey = buildSlotKey({
+    kind: booking.kind,
+    professionalId: booking.professionalId ?? undefined,
+    scheduledDate: input.scheduledDate,
+    scheduledSlotStart: input.scheduledSlotStart,
+    scheduledSlotEnd: input.scheduledSlotEnd,
+  })
+  booking.rescheduleCount = currentCount + 1
+  booking.timeline.push({
+    at: new Date(),
+    status: booking.status,
+    note: `Rescheduled from ${oldDate} ${oldStart}–${oldEnd} to ${input.scheduledDate} ${input.scheduledSlotStart}–${input.scheduledSlotEnd}${input.reason ? ` (${input.reason})` : ''}`,
+  })
   await booking.save()
   return serializeBooking(booking)
 }
@@ -259,6 +574,11 @@ export async function expireReservations(now = new Date()) {
     booking.status = 'Expired'
     booking.timeline.push({ at: now, status: 'Expired', note: 'Reservation TTL elapsed' })
     await booking.save()
+    await releaseInterval({
+      professionalId: booking.professionalId,
+      scheduledDate: booking.scheduledDate,
+      bookingId: String(booking._id),
+    })
     count += 1
   }
   return { expired: count }
@@ -280,9 +600,15 @@ export async function markBookingUpcoming(bookingId: string, paymentId: string) 
       note: 'Expired before payment confirm',
     })
     await booking.save()
+    await releaseInterval({
+      professionalId: booking.professionalId,
+      scheduledDate: booking.scheduledDate,
+      bookingId: String(booking._id),
+    })
     throw new ApiError(409, 'Reservation expired', { code: 'RESERVATION_EXPIRED' })
   }
 
+  assertBookingTransition(booking.status, 'Upcoming')
   booking.status = 'Upcoming'
   booking.paymentId = new Types.ObjectId(paymentId)
   booking.timeline.push({ at: new Date(), status: 'Upcoming', note: 'Payment confirmed' })

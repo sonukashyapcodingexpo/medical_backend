@@ -190,7 +190,7 @@ describe('Phase 4 applications + portal', () => {
       .set('Authorization', `Bearer ${proToken}`)
     expect(me.status).toBe(200)
     expect(me.body.data.operationalState).toBe('active')
-    expect(me.body.data.earnings.simulated).toBe(true)
+    expect(me.body.data.earnings.simulated).toBe(false)
 
     const restrict = await request(app)
       .post(`${env.API_PREFIX}/admin/professionals/${applicantUserId}/operational-state`)

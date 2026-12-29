@@ -17,7 +17,6 @@ const professionalAccountSchema = new Schema(
       ref: 'User',
       required: true,
       unique: true,
-      index: true,
     },
     applicationId: {
       type: Schema.Types.ObjectId,
@@ -35,14 +34,7 @@ const professionalAccountSchema = new Schema(
     services: [{ type: String }],
     simulatedEarningsPaise: { type: Number, default: 0 },
     simulatedAvailablePaise: { type: Number, default: 0 },
-    availability: [
-      {
-        dayOfWeek: { type: Number, min: 0, max: 6 },
-        startTime: { type: String },
-        endTime: { type: String },
-        isAvailable: { type: Boolean, default: true },
-      },
-    ],
+    credentialsNextExpiryAt: { type: Date, index: true },
   },
   { timestamps: true },
 )

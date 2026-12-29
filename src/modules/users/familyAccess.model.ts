@@ -30,7 +30,6 @@ const familyAccessGrantSchema = new Schema(
 )
 
 familyAccessGrantSchema.index({ subjectProfileId: 1, revokedAt: 1 })
-familyAccessGrantSchema.index({ accountUserId: 1 })
 
 export type FamilyAccessGrantDocument = InferSchemaType<typeof familyAccessGrantSchema> & {
   _id: Types.ObjectId

@@ -101,11 +101,14 @@ export const updateProfile = asyncHandler(async (req: Request, res: Response) =>
 })
 
 export const forgot = asyncHandler(async (req: Request, res: Response) => {
-  await forgotPassword((req.body as { email: string }).email)
+  const body = req.body as { email: string; audience?: 'patient' | 'admin' }
+  const result = await forgotPassword(body.email, { audience: body.audience })
   res.status(200).json(
     successResponse(
-      null,
-      'If an account exists for that email, password reset instructions were sent',
+      { emailConfigured: result.emailConfigured },
+      result.emailConfigured
+        ? 'If an account exists for that email, password reset instructions were sent'
+        : 'Email delivery is not configured yet. Reset link could not be emailed.',
     ),
   )
 })

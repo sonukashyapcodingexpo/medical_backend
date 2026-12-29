@@ -43,6 +43,11 @@ describe('SuperAdmin ops — break tests', () => {
     })
     adminToken = adminLogin.body.data.tokens.accessToken
 
+    const now = new Date()
+    const dt = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1))
+    while (dt.getUTCDay() !== 1) dt.setUTCDate(dt.getUTCDate() + 1)
+    const scheduledDate = dt.toISOString().slice(0, 10)
+
     const booking = await request(app)
       .post(`${env.API_PREFIX}/bookings`)
       .set('Authorization', `Bearer ${patientToken}`)
@@ -51,7 +56,7 @@ describe('SuperAdmin ops — break tests', () => {
         kind: 'doctor_home',
         professionalId: 'rajesh',
         patientProfileId,
-        scheduledDate: '2026-12-11',
+        scheduledDate,
         scheduledSlotStart: '10:00',
         scheduledSlotEnd: '10:15',
         mode: 'home',
@@ -103,19 +108,21 @@ describe('SuperAdmin ops — break tests', () => {
     expect(timelineNote).toMatch(/cancel\s*≠\s*automatic refund|cancel !==? automatic refund/i)
   })
 
-  it('invoices and payouts are honest empty collections', async () => {
+  it('invoices and payouts return paginated ledger collections', async () => {
     const invoices = await request(app)
       .get(`${env.API_PREFIX}/admin/finance/invoices`)
       .set('Authorization', `Bearer ${adminToken}`)
     expect(invoices.status).toBe(200)
     expect(invoices.body.data.items).toEqual([])
-    expect(String(invoices.body.data.message).toLowerCase()).toMatch(/not configured/)
+    expect(invoices.body.data.total).toBe(0)
+    expect(invoices.body.data.page).toBe(1)
 
     const payouts = await request(app)
       .get(`${env.API_PREFIX}/admin/finance/payouts`)
       .set('Authorization', `Bearer ${adminToken}`)
     expect(payouts.status).toBe(200)
     expect(payouts.body.data.items).toEqual([])
-    expect(String(payouts.body.data.message).toLowerCase()).toMatch(/not configured/)
+    expect(payouts.body.data.total).toBe(0)
+    expect(payouts.body.data.page).toBe(1)
   })
 })

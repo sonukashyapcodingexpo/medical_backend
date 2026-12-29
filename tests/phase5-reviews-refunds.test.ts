@@ -45,6 +45,11 @@ describe('Phase 5 reviews, refunds, catalog admin', () => {
     })
     adminToken = adminLogin.body.data.tokens.accessToken
 
+    const now = new Date()
+    const dt = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1))
+    while (dt.getUTCDay() !== 1) dt.setUTCDate(dt.getUTCDate() + 1)
+    const scheduledDate = dt.toISOString().slice(0, 10)
+
     const booking = await request(app)
       .post(`${env.API_PREFIX}/bookings`)
       .set('Authorization', `Bearer ${patientToken}`)
@@ -53,7 +58,7 @@ describe('Phase 5 reviews, refunds, catalog admin', () => {
         kind: 'doctor_home',
         professionalId: 'rajesh',
         patientProfileId,
-        scheduledDate: '2026-12-10',
+        scheduledDate,
         scheduledSlotStart: '09:00',
         scheduledSlotEnd: '09:15',
         mode: 'home',

@@ -285,6 +285,8 @@ Use `ObjectId` refs. Soft-delete with `deletedAt` where needed. Money in integer
 
 Seed parity: website `src/data/*`, Flutter mocks, SuperAdmin starters. Older seeds may say Bangalore; current website home coverage is Delhi NCR — document coexistence, do not silently merge.
 
+For a development database, `npm run seed:demo` adds one clearly named sample patient, two care bookings, an equipment rental, mock paid payments, and three `SAMPLE-` invoices. It is repeatable and leaves other records untouched. These sample payments do not collect money. Sign in to the patient website using `sample.patient@healthhome.example` and `SamplePatient!2026` to view the sample bookings. SuperAdmin shows the invoices under Finance → Invoices, where they can be viewed and printed. The sample amounts appear in finance totals until removed from the development database.
+
 ### 8.3 Availability, bookings, assignment
 
 **AvailabilitySlot** / deterministic `slotKey`:  

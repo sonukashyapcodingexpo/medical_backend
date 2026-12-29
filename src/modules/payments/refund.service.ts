@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { ApiError } from '../../utils/ApiError.js'
 import { writeAudit } from '../admin/auditLog.model.js'
+import { recordRefundOnInvoice } from '../finance/finance.service.js'
 import { Payment } from './payment.model.js'
+import { createPhonePeRefund } from './providers/paymentProvider.js'
 import { Refund } from './refund.model.js'
 
 function serialize(doc: InstanceType<typeof Refund>) {
@@ -61,13 +63,49 @@ export async function createRefund(
     ],
   })
 
-  // Mock provider succeed immediately
-  refund.status = 'succeeded'
-  refund.providerRefundId = `mock_rfnd_${randomUUID()}`
-  refund.statusHistory.push({ status: 'succeeded', at: new Date(), note: 'Mock refund succeeded' })
-  await refund.save()
+  if (payment.provider === 'phonepe') {
+    const merchantRefundTxnId = `RF${String(refund._id)}`.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 35)
+    const originalTxnId = String(payment.providerOrderId || payment.providerPaymentId || '')
+    try {
+      const result = await createPhonePeRefund({
+        merchantUserId: String(payment.accountUserId),
+        originalTransactionId: originalTxnId,
+        merchantRefundTransactionId: merchantRefundTxnId,
+        amountPaise: input.amountPaise,
+      })
+      refund.providerRefundId = result.providerRefundId
+      refund.status = result.state
+      refund.failureReason = result.state === 'failed' ? result.message || result.code : undefined
+      refund.statusHistory.push({
+        status: result.state,
+        at: new Date(),
+        note: `PhonePe refund: ${result.code || result.state}`,
+      })
+      await refund.save()
+    } catch (err) {
+      refund.status = 'failed'
+      refund.failureReason = err instanceof Error ? err.message : 'PhonePe refund failed'
+      refund.statusHistory.push({
+        status: 'failed',
+        at: new Date(),
+        note: refund.failureReason,
+      })
+      await refund.save()
+      throw err
+    }
+  } else {
+    // Mock provider succeeds immediately
+    refund.status = 'succeeded'
+    refund.providerRefundId = `mock_rfnd_${randomUUID()}`
+    refund.statusHistory.push({ status: 'succeeded', at: new Date(), note: 'Mock refund succeeded' })
+    await refund.save()
+  }
 
-  if (input.amountPaise >= payment.amountPaise) {
+  if (refund.status === 'succeeded') {
+    await recordRefundOnInvoice(String(payment._id), input.amountPaise).catch(() => undefined)
+  }
+
+  if (refund.status === 'succeeded' && input.amountPaise >= payment.amountPaise) {
     payment.status = 'refunded'
     payment.statusHistory.push({ status: 'refunded', at: new Date(), note: 'Full refund' })
     await payment.save()

@@ -128,6 +128,28 @@ bookingsRouter.post(
 )
 
 bookingsRouter.post(
+  '/:id/reschedule',
+  validate(bookingIdParamsSchema, 'params'),
+  validate(
+    z.object({
+      scheduledDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      scheduledSlotStart: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+      scheduledSlotEnd: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+      reason: z.string().trim().max(500).optional(),
+    }),
+  ),
+  asyncHandler(async (req, res) => {
+    const updated = await bookingService.rescheduleBooking({
+      actorUserId: req.user!.id,
+      actorRole: req.user!.role,
+      bookingId: String(req.params.id),
+      ...req.body,
+    })
+    res.status(200).json(successResponse(updated, 'Booking rescheduled'))
+  }),
+)
+
+bookingsRouter.post(
   '/:id/review',
   validate(bookingIdParamsSchema, 'params'),
   validate(

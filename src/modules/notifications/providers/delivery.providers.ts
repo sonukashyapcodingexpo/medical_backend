@@ -1,7 +1,13 @@
 import { env } from '../../../config/env.js'
 import { logger } from '../../../config/logger.js'
 
-export type DeliveryResult = { ok: boolean; provider: string; detail?: string }
+export type DeliveryResult = {
+  ok: boolean
+  status: 'sent' | 'skipped' | 'failed'
+  provider: string
+  messageId?: string
+  detail?: string
+}
 
 function resolveEmailProvider(): 'resend' | 'smtp' | 'mock' {
   const forced = env.EMAIL_PROVIDER
@@ -13,7 +19,10 @@ function resolveEmailProvider(): 'resend' | 'smtp' | 'mock' {
   return 'mock'
 }
 
-/** Email — Resend API when configured; SMTP_URL fallback; else mock. */
+/**
+ * Email delivery — returns `sent` ONLY after the external provider accepts the message.
+ * Unconfigured channels return `skipped` (never falsely reported as `sent`).
+ */
 export async function sendEmail(input: {
   to: string
   subject: string
@@ -24,7 +33,12 @@ export async function sendEmail(input: {
 
   if (provider === 'mock') {
     logger.debug({ to: input.to, subject: input.subject }, 'email skipped (no email provider)')
-    return { ok: true, provider: 'mock-email', detail: 'Email provider not configured' }
+    return {
+      ok: false,
+      status: 'skipped',
+      provider: 'unconfigured',
+      detail: 'Email provider not configured',
+    }
   }
 
   if (provider === 'resend') {
@@ -53,31 +67,60 @@ export async function sendEmail(input: {
         logger.error({ status: res.status, body }, 'Resend email failed')
         return {
           ok: false,
+          status: 'failed',
           provider: 'resend',
           detail: body.message || body.name || `HTTP ${res.status}`,
         }
       }
+      if (!body.id) {
+        return {
+          ok: false,
+          status: 'failed',
+          provider: 'resend',
+          detail: 'Resend did not return a message id',
+        }
+      }
       logger.info({ to: input.to, id: body.id }, 'email sent via Resend')
-      return { ok: true, provider: 'resend', detail: body.id }
+      return { ok: true, status: 'sent', provider: 'resend', messageId: body.id, detail: body.id }
     } catch (e) {
       const err = e as { message?: string }
       logger.error({ err }, 'Resend request error')
-      return { ok: false, provider: 'resend', detail: err.message || 'Resend request failed' }
+      return {
+        ok: false,
+        status: 'failed',
+        provider: 'resend',
+        detail: err.message || 'Resend request failed',
+      }
     }
   }
 
-  // SMTP hook (nodemailer can be plugged here later)
-  logger.info({ to: input.to, subject: input.subject }, 'email queued via SMTP_URL transport hook')
-  return { ok: true, provider: 'smtp' }
+  // SMTP transport library is not installed yet — report skipped honestly.
+  logger.warn({ to: input.to, subject: input.subject }, 'SMTP adapter not implemented; skipping email')
+  return {
+    ok: false,
+    status: 'skipped',
+    provider: 'smtp',
+    detail: 'SMTP transport adapter is not implemented',
+  }
 }
 
 export async function sendSms(input: { to: string; body: string }): Promise<DeliveryResult> {
   if (!env.SMS_PROVIDER_API_KEY) {
     logger.debug({ to: input.to }, 'sms skipped (SMS_PROVIDER_API_KEY not set)')
-    return { ok: true, provider: 'mock-sms', detail: 'SMS key not configured' }
+    return {
+      ok: false,
+      status: 'skipped',
+      provider: 'unconfigured',
+      detail: 'SMS provider not configured',
+    }
   }
-  logger.info({ to: input.to }, 'sms queued via SMS provider hook')
-  return { ok: true, provider: 'sms' }
+  logger.warn({ to: input.to }, 'SMS provider adapter not implemented; skipping SMS')
+  return {
+    ok: false,
+    status: 'skipped',
+    provider: 'sms',
+    detail: 'SMS provider adapter is not implemented',
+  }
 }
 
 export async function sendPush(input: {
@@ -88,10 +131,20 @@ export async function sendPush(input: {
 }): Promise<DeliveryResult> {
   if (!env.FCM_SERVER_KEY) {
     logger.debug({ userId: input.userId }, 'push skipped (FCM_SERVER_KEY not set)')
-    return { ok: true, provider: 'mock-push', detail: 'FCM not configured' }
+    return {
+      ok: false,
+      status: 'skipped',
+      provider: 'unconfigured',
+      detail: 'Push provider not configured',
+    }
   }
-  logger.info({ userId: input.userId, title: input.title }, 'push queued via FCM hook')
-  return { ok: true, provider: 'fcm' }
+  logger.warn({ userId: input.userId, title: input.title }, 'FCM adapter not implemented; skipping push')
+  return {
+    ok: false,
+    status: 'skipped',
+    provider: 'fcm',
+    detail: 'Push provider adapter is not implemented',
+  }
 }
 
 export { resolveEmailProvider }

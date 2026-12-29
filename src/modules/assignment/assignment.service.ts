@@ -2,6 +2,7 @@ import { ApiError } from '../../utils/ApiError.js'
 import { Booking } from '../bookings/booking.model.js'
 import { serializeBooking } from '../bookings/booking.service.js'
 import { Professional } from '../catalog/professional.model.js'
+import { ProfessionalAccount } from '../professionals/professionalAccount.model.js'
 import { Assignment } from './assignment.model.js'
 
 const assignmentModel = () =>
@@ -109,7 +110,20 @@ export async function getBookingAssignment(accountUserId: string, bookingId: str
     return null
   }
   const assignment = await Assignment.findById(booking.currentAssignmentId)
-  return assignment ? serializeAssignment(assignment) : null
+  if (!assignment) return null
+  let professionalAccountUserId: string | undefined
+  if (assignment.professionalId) {
+    const [portalAcc, pro] = await Promise.all([
+      ProfessionalAccount.findOne({ publicProfessionalId: assignment.professionalId }).select('accountUserId'),
+      Professional.findById(assignment.professionalId).select('accountUserId'),
+    ])
+    const uid = portalAcc?.accountUserId ?? pro?.accountUserId
+    if (uid) professionalAccountUserId = String(uid)
+  }
+  return {
+    ...serializeAssignment(assignment),
+    ...(professionalAccountUserId ? { professionalAccountUserId } : {}),
+  }
 }
 
 export async function listProfessionalAssignments(professionalId: string) {
@@ -135,9 +149,11 @@ export async function listProfessionalAssignments(professionalId: string) {
       endTime: booking.scheduledSlotEnd,
       feeAmountPaise: booking.pricePaise ?? 0,
       bookingStatus: booking.status,
+      serviceMode: booking.mode,
       booking: {
         id: String(booking._id),
         status: booking.status,
+        mode: booking.mode,
         serviceTitle: booking.serviceTitle,
         scheduledDate: booking.scheduledDate,
         startTime: booking.scheduledSlotStart,
@@ -164,9 +180,11 @@ export async function getAssignmentForProfessional(assignmentId: string, profess
     startTime: booking?.scheduledSlotStart,
     endTime: booking?.scheduledSlotEnd,
     feeAmountPaise: booking?.pricePaise ?? 0,
+    serviceMode: booking?.mode,
     booking: booking
       ? {
           id: String(booking._id),
+          mode: booking.mode,
           status: booking.status,
           serviceTitle: booking.serviceTitle,
           scheduledDate: booking.scheduledDate,

@@ -23,6 +23,16 @@ professionalPortalRouter.get(
 )
 
 professionalPortalRouter.get(
+  '/me/payouts',
+  asyncHandler(async (req, res) => {
+    const page = req.query.page ? Number(req.query.page) : 1
+    const limit = req.query.limit ? Number(req.query.limit) : 50
+    const result = await portalService.getMyPayouts(req.user!.id, page, limit)
+    res.status(200).json(successResponse(result, 'OK'))
+  }),
+)
+
+professionalPortalRouter.get(
   '/me/availability',
   asyncHandler(async (req, res) => {
     const slots = await portalService.getAvailability(req.user!.id)
@@ -37,11 +47,11 @@ professionalPortalRouter.put(
       slots: z.array(
         z.object({
           dayOfWeek: z.number().int().min(0).max(6),
-          startTime: z.string().min(1),
-          endTime: z.string().min(1),
+          startTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+          endTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
           isAvailable: z.boolean().optional(),
         }),
-      ),
+      ).max(50),
     }),
   ),
   asyncHandler(async (req, res) => {
@@ -84,17 +94,36 @@ adminProfessionalsRouter.post(
 
 adminProfessionalsRouter.get(
   '/',
-  asyncHandler(async (_req, res) => {
-    const rows = await ProfessionalAccount.find().sort({ updatedAt: -1 }).limit(100)
+  asyncHandler(async (req, res) => {
+    const page = Math.max(Number(req.query.page) || 1, 1)
+    const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 100)
+    const operationalState =
+      typeof req.query.operationalState === 'string' && req.query.operationalState.trim()
+        ? req.query.operationalState.trim()
+        : undefined
+    const filter: Record<string, unknown> = {}
+    if (operationalState) filter.operationalState = operationalState
+    const [rows, total] = await Promise.all([
+      ProfessionalAccount.find(filter)
+        .sort({ updatedAt: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit),
+      ProfessionalAccount.countDocuments(filter),
+    ])
     res.status(200).json(
       successResponse(
-        rows.map((r) => ({
-          id: String(r._id),
-          accountUserId: String(r.accountUserId),
-          applicationId: String(r.applicationId),
-          publicProfessionalId: r.publicProfessionalId,
-          operationalState: r.operationalState,
-        })),
+        {
+          items: rows.map((r) => ({
+            id: String(r._id),
+            accountUserId: String(r.accountUserId),
+            applicationId: String(r.applicationId),
+            publicProfessionalId: r.publicProfessionalId,
+            operationalState: r.operationalState,
+          })),
+          page,
+          limit,
+          total,
+        },
         'OK',
       ),
     )

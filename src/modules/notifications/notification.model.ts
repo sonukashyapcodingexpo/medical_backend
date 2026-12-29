@@ -18,6 +18,10 @@ const notificationSchema = new Schema(
       default: 'queued',
       index: true,
     },
+    provider: { type: String },
+    externalMessageId: { type: String },
+    dedupeKey: { type: String },
+    nextAttemptAt: { type: Date },
     attempts: { type: Number, default: 0 },
     lastError: { type: String },
     bookingId: { type: Schema.Types.ObjectId, ref: 'Booking' },
@@ -27,7 +31,14 @@ const notificationSchema = new Schema(
 )
 
 notificationSchema.index({ userId: 1, createdAt: -1 })
-notificationSchema.index({ deliveryStatus: 1, createdAt: 1 })
+notificationSchema.index({ deliveryStatus: 1, nextAttemptAt: 1, createdAt: 1 })
+notificationSchema.index(
+  { dedupeKey: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { dedupeKey: { $type: 'string' } },
+  },
+)
 
 export type NotificationDocument = InferSchemaType<typeof notificationSchema> & {
   _id: Types.ObjectId

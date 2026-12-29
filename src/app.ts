@@ -23,6 +23,7 @@ import { cartRouter, equipmentOrdersRouter } from './modules/cart/cart.routes.js
 import { catalogRouter } from './modules/catalog/catalog.routes.js'
 import { diagnosticsRouter } from './modules/diagnostics/diagnostic.routes.js'
 import { healthRouter } from './modules/health/health.routes.js'
+import { systemRouter } from './modules/system/system.routes.js'
 import { medicalRecordsRouter } from './modules/medical-records/medicalRecord.routes.js'
 import { notificationsRouter } from './modules/notifications/notification.routes.js'
 import { paymentsRouter } from './modules/payments/payment.routes.js'
@@ -87,6 +88,7 @@ export function createApp() {
   })
 
   app.use(healthRouter)
+  app.use(`${env.API_PREFIX}/system`, systemRouter)
   app.use(`${env.API_PREFIX}/auth`, authRouter)
   app.use(`${env.API_PREFIX}/users`, usersRouter)
   app.use(`${env.API_PREFIX}/catalog`, catalogRouter)

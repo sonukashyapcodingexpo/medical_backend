@@ -21,6 +21,7 @@ function serializeDoc(doc: InstanceType<typeof ProfessionalDocument>) {
     originalBytes: doc.originalBytes,
     storedBytes: doc.storedBytes,
     verificationStatus: doc.verificationStatus,
+    expiresAt: doc.expiresAt?.toISOString?.(),
     url: delivery.url,
   }
 }
@@ -88,6 +89,12 @@ export async function listDocuments(accountUserId: string, applicationId: string
   return documentsForApplication(String(app._id))
 }
 
+export async function listDocumentsAdmin(applicationId: string) {
+  const app = await ProfessionalApplication.findById(applicationId)
+  if (!app) throw new ApiError(404, 'Application not found', { code: 'APPLICATION_NOT_FOUND' })
+  return documentsForApplication(String(app._id))
+}
+
 export async function updateDraftSteps(
   accountUserId: string,
   applicationId: string,
@@ -126,6 +133,7 @@ export async function addDocument(
     mimeType: string
     originalBytes: number
     storedBytes: number
+    expiresAt?: string
   },
 ) {
   const app = await ProfessionalApplication.findOne({ _id: applicationId, accountUserId })
@@ -146,8 +154,37 @@ export async function addDocument(
   await ProfessionalDocument.deleteMany({ applicationId, key: input.key })
   const doc = await ProfessionalDocument.create({
     applicationId,
-    ...input,
+    key: input.key,
+    storageKey: input.storageKey,
+    mimeType: input.mimeType,
+    originalBytes: input.originalBytes,
+    storedBytes: input.storedBytes,
+    expiresAt: input.expiresAt ? new Date(input.expiresAt) : undefined,
     verificationStatus: 'pending',
+  })
+  return serializeDoc(doc)
+}
+
+export async function updateDocumentAdmin(
+  adminUserId: string,
+  applicationId: string,
+  documentId: string,
+  input: { verificationStatus?: 'pending' | 'verified' | 'rejected'; expiresAt?: string | null },
+) {
+  const doc = await ProfessionalDocument.findOne({ _id: documentId, applicationId })
+  if (!doc) throw new ApiError(404, 'Document not found', { code: 'DOCUMENT_NOT_FOUND' })
+  if (input.verificationStatus) doc.verificationStatus = input.verificationStatus
+  if (input.expiresAt !== undefined) {
+    doc.expiresAt = input.expiresAt ? new Date(input.expiresAt) : undefined
+  }
+  await doc.save()
+  await writeAudit({
+    actorUserId: adminUserId,
+    actorRole: 'admin',
+    action: 'application.document.update',
+    entityType: 'ProfessionalDocument',
+    entityId: String(doc._id),
+    after: { verificationStatus: doc.verificationStatus, expiresAt: doc.expiresAt?.toISOString?.() },
   })
   return serializeDoc(doc)
 }
@@ -273,18 +310,26 @@ export async function approveApplication(
     String(
       steps.specialty ??
         steps.primaryQualification ??
-        steps.medicalCouncil ??
         app.role,
     ).trim() || app.role
+  const qualifications = [
+    steps.primaryQualification,
+    ...(Array.isArray(steps.additionalQualifications) ? steps.additionalQualifications : []),
+  ]
+    .map((q) => String(q ?? '').trim())
+    .filter(Boolean)
 
-  const photo = await ProfessionalDocument.findOne({
-    applicationId: app._id,
-    key: 'profilePhoto',
-  }).sort({ createdAt: -1 })
-  const imageUrl = photo
-    ? createSignedDownloadUrl(photo.storageKey, 600, { mimeType: photo.mimeType }).url
-    : undefined
+  // Only carry over explicitly reviewed modes (never invent modes or default fees).
+  const allowedModes = new Set(['on_call', 'video', 'home_visit', 'clinic_visit'])
+  const requestedModes = Array.isArray(steps.modes)
+    ? steps.modes.map(String).filter((m) => allowedModes.has(m))
+    : []
 
+  const serviceAreas = Array.isArray(steps.serviceAreas)
+    ? steps.serviceAreas.map((a) => String(a ?? '').trim()).filter(Boolean)
+    : []
+
+  // Do NOT put an expiring private signed document URL into the permanent public catalog imageUrl.
   let professionalPublicId = input.professionalPublicId?.trim()
   if (professionalPublicId) {
     const pro = await Professional.findById(professionalPublicId)
@@ -293,7 +338,6 @@ export async function approveApplication(
     }
     pro.accountUserId = app.accountUserId
     pro.applicationId = String(app._id)
-    if (imageUrl) pro.imageUrl = imageUrl
     if (!pro.name) pro.name = displayName
     await pro.save()
   } else {
@@ -305,35 +349,28 @@ export async function approveApplication(
       existing.name = displayName
       existing.specialty = specialty
       existing.role = app.role
-      existing.active = true
-      existing.isAvailable = true
-      if (imageUrl) existing.imageUrl = imageUrl
+      if (qualifications.length) existing.qualifications = qualifications
+      if (serviceAreas.length) existing.homeVisitAreas = serviceAreas
       await existing.save()
     } else {
+      // Unpublished & unavailable until SuperAdmin reviews and publishes offerings, fees, and schedule.
       await Professional.create({
         _id: professionalPublicId,
         role: app.role,
         name: displayName,
         specialty,
-        qualifications: [],
-        imageUrl,
+        qualifications,
         rating: 0,
         reviewCount: 0,
-        isAvailable: true,
+        isAvailable: false,
         consultationMinutes: 15,
-        modes: ['on_call', 'video', 'home_visit', 'clinic_visit'],
-        fees: {
-          on_call: { amountPaise: 49900, priceStatus: 'confirmed' },
-          video: { amountPaise: 49900, priceStatus: 'confirmed' },
-          home_visit: { amountPaise: 79900, priceStatus: 'confirmed' },
-          clinic_visit: { amountPaise: 69900, priceStatus: 'confirmed' },
-        },
+        modes: requestedModes,
+        fees: {},
+        availability: [],
         accountUserId: app.accountUserId,
         applicationId: String(app._id),
-        active: true,
-        homeVisitAreas: Array.isArray(steps.serviceAreas)
-          ? steps.serviceAreas.map(String)
-          : [],
+        active: false,
+        homeVisitAreas: serviceAreas,
       })
     }
   }

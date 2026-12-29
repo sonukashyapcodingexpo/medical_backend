@@ -9,6 +9,14 @@ import { User } from '../src/modules/auth/user.model.js'
 import { Booking } from '../src/modules/bookings/booking.model.js'
 import { expireReservations } from '../src/modules/bookings/booking.service.js'
 
+function nextWeekdayIso(targetDay: number, offsetWeeks = 0): string {
+  const now = new Date()
+  const dt = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1))
+  while (dt.getUTCDay() !== targetDay) dt.setUTCDate(dt.getUTCDate() + 1)
+  dt.setUTCDate(dt.getUTCDate() + offsetWeeks * 7)
+  return dt.toISOString().slice(0, 10)
+}
+
 async function registerPatient(app: ReturnType<typeof createApp>, email: string) {
   const res = await request(app).post(`${env.API_PREFIX}/auth/register`).send({
     name: 'Test Patient',
@@ -44,11 +52,12 @@ describe('Phase 2 bookings + payments + assignment', () => {
 
   it('creates a reservation with Idempotency-Key and blocks double-book', async () => {
     const { token, patientProfileId } = await registerPatient(app, 'book1@example.com')
+    const mon = nextWeekdayIso(1)
     const payload = {
       kind: 'doctor_home',
       professionalId: 'rajesh',
       patientProfileId,
-      scheduledDate: '2026-11-12',
+      scheduledDate: mon,
       scheduledSlotStart: '09:00',
       scheduledSlotEnd: '09:15',
       mode: 'home',
@@ -63,7 +72,7 @@ describe('Phase 2 bookings + payments + assignment', () => {
 
     expect(first.status).toBe(201)
     expect(first.body.data.status).toBe('PendingPayment')
-    expect(first.body.data.slotKey).toBe('doctor_home:rajesh:2026-11-12:09:00-09:15')
+    expect(first.body.data.slotKey).toBe(`doctor_home:rajesh:${mon}:09:00-09:15`)
     expect(first.body.data.pricePaise).toBe(79900)
     expect(first.body.data.reservationExpiresAt).toBeTruthy()
 
@@ -94,7 +103,7 @@ describe('Phase 2 bookings + payments + assignment', () => {
         kind: 'video_consult',
         professionalId: 'priya',
         patientProfileId,
-        scheduledDate: '2026-11-13',
+        scheduledDate: nextWeekdayIso(2),
         scheduledSlotStart: '10:00',
         scheduledSlotEnd: '10:15',
         mode: 'video',
@@ -136,7 +145,7 @@ describe('Phase 2 bookings + payments + assignment', () => {
         kind: 'doctor_home',
         professionalId: 'amit',
         patientProfileId,
-        scheduledDate: '2026-11-14',
+        scheduledDate: nextWeekdayIso(1, 1),
         scheduledSlotStart: '11:00',
         scheduledSlotEnd: '11:15',
         mode: 'home',
@@ -170,7 +179,7 @@ describe('Phase 2 bookings + payments + assignment', () => {
         kind: 'clinic_visit',
         professionalId: 'kavya',
         patientProfileId,
-        scheduledDate: '2026-11-15',
+        scheduledDate: nextWeekdayIso(1, 2),
         scheduledSlotStart: '12:00',
         scheduledSlotEnd: '12:15',
         mode: 'clinic',
@@ -211,9 +220,9 @@ describe('Phase 2 bookings + payments + assignment', () => {
         kind: 'doctor_home',
         professionalId: 'arjun',
         patientProfileId,
-        scheduledDate: '2026-11-16',
-        scheduledSlotStart: '13:00',
-        scheduledSlotEnd: '13:15',
+        scheduledDate: nextWeekdayIso(2, 1),
+        scheduledSlotStart: '12:00',
+        scheduledSlotEnd: '12:15',
         mode: 'home',
         serviceTitle: 'Home visit · Dr. Arjun Mehta',
       })

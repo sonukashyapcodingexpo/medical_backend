@@ -15,6 +15,11 @@ export const listServices = asyncHandler(async (req: Request, res: Response) => 
   res.status(200).json(successResponse(result.items, 'OK', result.meta))
 })
 
+export const getService = asyncHandler(async (req: Request, res: Response) => {
+  const service = await catalogService.getServiceById(String(req.params.id))
+  res.status(200).json(successResponse(service, 'OK'))
+})
+
 export const listProfessionals = asyncHandler(async (req: Request, res: Response) => {
   const result = await catalogService.listProfessionals(
     req.query as unknown as {

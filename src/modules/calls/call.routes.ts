@@ -29,3 +29,39 @@ callsRouter.post(
     res.status(201).json(successResponse(session, 'Call session created'))
   }),
 )
+
+callsRouter.post(
+  '/sessions/:sessionId/renew',
+  asyncHandler(async (req, res) => {
+    const result = await callService.renewCallToken({
+      userId: req.user!.id,
+      role: req.user!.role,
+      sessionId: String(req.params.sessionId),
+    })
+    res.status(200).json(successResponse(result, 'Token renewed'))
+  }),
+)
+
+callsRouter.post(
+  '/sessions/:sessionId/end',
+  asyncHandler(async (req, res) => {
+    const result = await callService.endCallSession({
+      userId: req.user!.id,
+      role: req.user!.role,
+      sessionId: String(req.params.sessionId),
+    })
+    res.json(successResponse(result, 'Call ended'))
+  }),
+)
+
+callsRouter.get(
+  '/sessions/:sessionId',
+  asyncHandler(async (req, res) => {
+    const result = await callService.getCallSessionStatus({
+      userId: req.user!.id,
+      role: req.user!.role,
+      sessionId: String(req.params.sessionId),
+    })
+    res.json(successResponse(result))
+  }),
+)
