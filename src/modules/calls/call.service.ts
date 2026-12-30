@@ -9,6 +9,7 @@ import { bookingContext, closeCall, hasEndedCall, isLiveCallDemo } from './callL
 import type { BookingDocument } from '../bookings/booking.model.js'
 
 const MAX_SHORT_TTL_SECONDS = 120
+const JOIN_SPACING_MS = 1500
 
 function resolveCallType(
   bookingMode: string,
@@ -109,6 +110,7 @@ export async function createCallSession(input: Actor & { bookingId: string; call
   // sign the persisted channel, never their independently generated candidate.
   const uid = callUid(input.userId)
   for (let attempt = 0; attempt < 2; attempt++) {
+    const requestedAt = Date.now()
     let session
     try {
       session = await CallSession.findOneAndUpdate(active, {
@@ -119,7 +121,7 @@ export async function createCallSession(input: Actor & { bookingId: string; call
           provider: env.AGORA_ENABLED && env.AGORA_APP_ID && env.AGORA_APP_CERTIFICATE ? 'agora' : 'stub',
           callType,
           createdByUserId: input.userId,
-          startedAt: new Date(),
+          startedAt: new Date(requestedAt),
         },
       }, { upsert: true, new: true })
     } catch (err) {
@@ -142,8 +144,14 @@ export async function createCallSession(input: Actor & { bookingId: string; call
       await closeCall({ _id: session._id })
       throw callEnded()
     }
+    // Stagger initial signaling when two browsers open a new room together.
+    // Compare server request times so client clock differences do not matter.
+    const elapsed = Math.max(0, requestedAt - session.startedAt.getTime())
+    const joinDelayMs = String(session.createdByUserId) === input.userId
+      ? 0 : Math.max(0, JOIN_SPACING_MS - elapsed)
     return {
       sessionId: String(session._id),
+      joinDelayMs,
       bookingId: String(booking._id),
       status: session.status,
       callType,

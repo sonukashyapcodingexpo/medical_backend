@@ -178,6 +178,23 @@ describe('Production phases A–F', () => {
       expect(joined.body.data.callType).toBe('audio')
     })
 
+    it('spaces only the second participant joining a newly created room', async () => {
+      const id = String((await liveBooking('concurrent'))._id)
+      const [patient, professional] = await Promise.all([join(id), join(id, proToken)])
+      expect(patient.status).toBe(201)
+      expect(professional.status).toBe(201)
+      const first = patient.body.data
+      const second = professional.body.data
+      expect(first.sessionId).toBe(second.sessionId)
+      const [immediate, delayed] = [first.joinDelayMs, second.joinDelayMs].sort((a, b) => a - b)
+      expect(immediate).toBe(0)
+      expect(delayed).toBeGreaterThan(0)
+      expect(delayed).toBeLessThanOrEqual(1500)
+      await CallSession.findByIdAndUpdate(first.sessionId, { startedAt: new Date(Date.now() - 5000) })
+      expect((await join(id)).body.data.joinDelayMs).toBe(0)
+      expect((await join(id, proToken)).body.data.joinDelayMs).toBe(0)
+    })
+
     it('allows repeat test calls only inside the private demo period', async () => {
       const original = await Booking.findById(videoBookingId).orFail()
       const professionalId = 'call-demo-example'
