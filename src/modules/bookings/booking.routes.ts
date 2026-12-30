@@ -11,7 +11,6 @@ import {
   saveIdempotentResponse,
 } from '../common/idempotency.service.js'
 import { z } from 'zod'
-import rateLimit from 'express-rate-limit'
 import * as assignmentService from '../assignment/assignment.service.js'
 import * as reviewService from '../reviews/review.service.js'
 import * as bookingService from './booking.service.js'
@@ -164,19 +163,17 @@ bookingsRouter.post(
   }),
 )
 
-const locationLimiter = rateLimit({
-  windowMs: 60_000,
-  max: 60,
-  standardHeaders: true,
-  legacyHeaders: false,
+const locationParams = z.object({ id: z.string().regex(/^[a-f\d]{24}$/i) })
+bookingsRouter.use('/:id/location', validate(locationParams, 'params'), (_req, res, next) => {
+  res.setHeader('Cache-Control', 'private, no-store')
+  next()
 })
 
 bookingsRouter.post(
   '/:id/location',
-  locationLimiter,
-  validate(bookingIdParamsSchema, 'params'),
   validate(
     z.object({
+      assignmentId: z.string().regex(/^[a-f\d]{24}$/i).optional(),
       lat: z.number(),
       lng: z.number(),
       accuracyMeters: z.number().positive().optional(),
@@ -195,7 +192,6 @@ bookingsRouter.post(
 
 bookingsRouter.get(
   '/:id/location',
-  validate(bookingIdParamsSchema, 'params'),
   asyncHandler(async (req, res) => {
     const point = await locationService.getLatestBookingLocation({
       userId: req.user!.id,
@@ -208,7 +204,6 @@ bookingsRouter.get(
 
 bookingsRouter.get(
   '/:id/location/history',
-  validate(bookingIdParamsSchema, 'params'),
   asyncHandler(async (req, res) => {
     const points = await locationService.getBookingLocationHistory({
       userId: req.user!.id,
@@ -216,5 +211,23 @@ bookingsRouter.get(
       bookingId: String(req.params.id),
     })
     res.status(200).json(successResponse(points, 'OK'))
+  }),
+)
+
+bookingsRouter.get(
+  '/:id/location/live',
+  asyncHandler(async (req, res) => {
+    const query = z.object({
+      after: z.string().datetime().optional(),
+      assignmentId: z.string().regex(/^[a-f\d]{24}$/i).optional(),
+      checkOnly: z.literal('true').optional(),
+    }).parse(req.query)
+    const state = await locationService.getLiveTracking({
+      userId: req.user!.id,
+      role: req.user!.role,
+      bookingId: String(req.params.id),
+      ...query,
+    })
+    res.status(200).json(successResponse(state, 'OK'))
   }),
 )

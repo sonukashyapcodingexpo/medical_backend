@@ -6,10 +6,15 @@ import { successResponse } from '../../utils/ApiResponse.js'
 import { validate } from '../../utils/validate.js'
 import { CALL_TYPES } from './callSession.model.js'
 import * as callService from './call.service.js'
+import { watchCallEnd } from './callLifecycle.js'
 
 export const callsRouter = Router()
 
 callsRouter.use(authenticate)
+callsRouter.use((_req, res, next) => {
+  res.setHeader('Cache-Control', 'private, no-store')
+  next()
+})
 
 callsRouter.post(
   '/sessions',
@@ -57,11 +62,22 @@ callsRouter.post(
 callsRouter.get(
   '/sessions/:sessionId',
   asyncHandler(async (req, res) => {
-    const result = await callService.getCallSessionStatus({
-      userId: req.user!.id,
-      role: req.user!.role,
-      sessionId: String(req.params.sessionId),
-    })
-    res.json(successResponse(result))
+    const sessionId = String(req.params.sessionId)
+    const watch = req.query.watch === '1' ? watchCallEnd(sessionId) : undefined
+    if (watch) res.once('close', watch.dispose)
+    try {
+      const result = await callService.getCallSessionStatus({
+        userId: req.user!.id,
+        role: req.user!.role,
+        sessionId,
+      })
+      if (!result.ended && watch && await watch.result) {
+        result.ended = true
+        result.status = 'ended'
+      }
+      if (!res.destroyed) res.json(successResponse(result))
+    } finally {
+      watch?.dispose()
+    }
   }),
 )

@@ -25,6 +25,7 @@ const userSchema = new Schema(
     },
     city: { type: String, trim: true },
     emailVerifiedAt: { type: Date },
+    callDemoExpiresAt: { type: Date, immutable: true },
     phoneVerifiedAt: { type: Date },
     passwordResetTokenHash: { type: String, select: false },
     passwordResetExpiresAt: { type: Date, select: false },

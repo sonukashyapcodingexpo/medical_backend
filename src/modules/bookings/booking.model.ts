@@ -60,6 +60,7 @@ const bookingSchema = new Schema(
     slotKey: { type: String, required: true },
     mode: { type: String, enum: BOOKING_MODES, required: true },
     paymentId: { type: Schema.Types.ObjectId, ref: 'Payment' },
+    callDemoExpiresAt: { type: Date, immutable: true },
     reservationExpiresAt: { type: Date },
     cancelReason: { type: String },
     refundEligiblePaise: { type: Number },
@@ -74,6 +75,7 @@ const bookingSchema = new Schema(
 )
 
 bookingSchema.index({ accountUserId: 1, status: 1, scheduledDate: -1 })
+bookingSchema.index({ professionalId: 1, currentAssignmentId: 1, mode: 1, status: 1 })
 bookingSchema.index({ status: 1, reservationExpiresAt: 1 })
 bookingSchema.index({ patientProfileId: 1, scheduledDate: -1 })
 bookingSchema.index(

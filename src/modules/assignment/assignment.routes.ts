@@ -6,6 +6,7 @@ import { asyncHandler } from '../../utils/asyncHandler.js'
 import { successResponse } from '../../utils/ApiResponse.js'
 import { validate } from '../../utils/validate.js'
 import { ProfessionalAccount } from '../professionals/professionalAccount.model.js'
+import { Professional } from '../catalog/professional.model.js'
 import * as assignmentService from './assignment.service.js'
 
 const rejectSchema = z.object({
@@ -18,11 +19,16 @@ async function resolveProfessionalId(req: {
   body?: Record<string, unknown>
 }): Promise<string> {
   const fromQuery = String(req.query.professionalId ?? req.body?.professionalId ?? '')
-  if (fromQuery) return fromQuery
+  if (fromQuery && req.user?.role === 'admin') return fromQuery
   if (req.user?.role === 'professional' || req.user?.role === 'admin') {
     const account = await ProfessionalAccount.findOne({ accountUserId: req.user.id })
     const id = account?.publicProfessionalId
-    if (id) return id
+    if (account && account.operationalState !== 'active') throw new ApiError(403, 'Professional is inactive')
+    if (id && (!fromQuery || fromQuery === id)) return id
+    if (!account && fromQuery && await Professional.exists({
+      _id: fromQuery, accountUserId: req.user.id, active: true,
+    })) return fromQuery
+    if (fromQuery) throw new ApiError(403, 'Not assigned to this professional profile')
   }
   throw new ApiError(400, 'professionalId required', { code: 'PROFESSIONAL_ID_REQUIRED' })
 }

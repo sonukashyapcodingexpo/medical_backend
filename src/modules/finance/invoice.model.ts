@@ -25,6 +25,8 @@ const invoiceSchema = new Schema(
   { timestamps: true },
 )
 
+invoiceSchema.index({ accountUserId: 1, issuedAt: -1, _id: -1 })
+
 export type InvoiceDocument = InferSchemaType<typeof invoiceSchema> & {
   _id: Types.ObjectId
 }

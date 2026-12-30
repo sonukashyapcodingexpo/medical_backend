@@ -1,13 +1,14 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { env } from '../../config/env.js'
 import { ApiError } from '../../utils/ApiError.js'
-import { assertCanJoinCall, loadBookingForCall } from './callAccess.service.js'
+import { assertCanJoinCall, hasCallAssignment, loadBookingForCall } from './callAccess.service.js'
 import { CallSession, type CallType } from './callSession.model.js'
 import { buildAgoraRtcToken } from './agoraToken.js'
 import { assertCallWindow } from './callWindow.js'
-import { Assignment } from '../assignment/assignment.model.js'
+import { bookingContext, closeCall, hasEndedCall, isLiveCallDemo } from './callLifecycle.js'
+import type { BookingDocument } from '../bookings/booking.model.js'
 
-const MAX_SHORT_TTL_SECONDS = 900
+const MAX_SHORT_TTL_SECONDS = 120
 
 function resolveCallType(
   bookingMode: string,
@@ -28,21 +29,16 @@ function resolveCallType(
   })
 }
 
-function stubUid(userId: string): number {
+function callUid(userId: string): number {
   const hex = createHash('sha256').update(userId).digest('hex').slice(0, 8)
   const n = Number.parseInt(hex, 16) % 2_147_483_647
   return n === 0 ? 1 : n
 }
 
-async function assertJoinableBooking(input: {
-  userId: string
-  role: string
-  bookingId: string
-  callType?: CallType
-}) {
-  const booking = await loadBookingForCall(input.bookingId)
-  await assertCanJoinCall({ userId: input.userId, role: input.role, booking })
+type Actor = { userId: string; role: string }
+type SessionRequest = Actor & { sessionId: string }
 
+async function requireLiveBooking(booking: BookingDocument, requested?: CallType) {
   if (!['Upcoming', 'Active'].includes(booking.status)) {
     throw new ApiError(409, 'Call not available for this booking status', {
       code: 'CALL_NOT_AVAILABLE',
@@ -50,29 +46,20 @@ async function assertJoinableBooking(input: {
   }
 
   // Validate booking mode supports calling before checking time window.
-  const callType = resolveCallType(booking.mode, input.callType)
+  const callType = resolveCallType(booking.mode, requested)
 
-  if (!booking.professionalId) {
-    throw new ApiError(409, 'A professional has not been assigned to this call', {
-      code: 'CALL_NOT_ASSIGNED',
-    })
-  }
-  if (
-    booking.currentAssignmentId &&
-    !(await Assignment.exists({
-      _id: booking.currentAssignmentId,
-      bookingId: booking._id,
-      professionalId: booking.professionalId,
-      status: { $in: ['accepted', 'assigned'] },
-    }))
-  ) {
+  if (!(await hasCallAssignment(booking))) {
     throw new ApiError(409, 'Professional assignment is not ready for this call', {
       code: 'CALL_NOT_ASSIGNED',
     })
   }
 
-  assertCallWindow(booking.scheduledDate, booking.scheduledSlotStart, booking.scheduledSlotEnd)
-  return { booking, callType }
+  if (booking.callDemoExpiresAt) {
+    if (!isLiveCallDemo(booking)) throw new ApiError(409, 'Call demo unavailable or expired', { code: 'DEMO_EXPIRED' })
+  } else {
+    assertCallWindow(booking.scheduledDate, booking.scheduledSlotStart, booking.scheduledSlotEnd)
+  }
+  return callType
 }
 
 function issueToken(channel: string, uid: number) {
@@ -105,120 +92,111 @@ function issueToken(channel: string, uid: number) {
   }
 }
 
-export async function createCallSession(input: {
-  userId: string
-  role: string
-  bookingId: string
-  callType?: CallType
-}) {
-  const { booking, callType } = await assertJoinableBooking(input)
+function callEnded() {
+  return new ApiError(409, 'This call has ended', { code: 'CALL_ENDED' })
+}
 
-  const ended = await CallSession.exists({
-    bookingId: booking._id,
-    $or: [{ status: 'ended' }, { endedAt: { $exists: true } }],
-  })
-  if (ended) {
-    throw new ApiError(409, 'This call has ended', { code: 'CALL_ENDED' })
-  }
+export async function createCallSession(input: Actor & { bookingId: string; callType?: CallType }) {
+  const booking = await loadBookingForCall(input.bookingId)
+  await assertCanJoinCall({ ...input, booking })
+  const callType = await requireLiveBooking(booking, input.callType)
+  const context = bookingContext(booking)
+  const active = { bookingId: booking._id, status: 'active' }
+  // A deliberate hangup is final. Retiring an old assignment or slot is not.
+  if (await hasEndedCall(booking)) throw callEnded()
 
-  const channel = `hh-call-${String(booking._id)}`
-  const uid = stubUid(input.userId)
-  const issued = issueToken(channel, uid)
-
-  let session
-  try {
-    session = await CallSession.findOneAndUpdate(
-      { bookingId: booking._id, status: 'active' },
-      {
+  // A concurrent join may already have created the room. Both parties must
+  // sign the persisted channel, never their independently generated candidate.
+  const uid = callUid(input.userId)
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let session
+    try {
+      session = await CallSession.findOneAndUpdate(active, {
         $setOnInsert: {
-          bookingId: booking._id,
+          ...active,
+          bookingContext: context,
+          channel: `hh-call-${booking._id}-${randomBytes(8).toString('hex')}`,
+          provider: env.AGORA_ENABLED && env.AGORA_APP_ID && env.AGORA_APP_CERTIFICATE ? 'agora' : 'stub',
           callType,
-          provider: issued.provider,
-          status: 'active',
-          channel,
           createdByUserId: input.userId,
           startedAt: new Date(),
         },
-      },
-      { upsert: true, new: true },
-    )
-  } catch (err) {
-    const code =
-      typeof err === 'object' && err && 'code' in err ? (err as { code?: number }).code : undefined
-    if (code !== 11000) throw err
-    session = await CallSession.findOne({ bookingId: booking._id, status: 'active' })
-    if (!session) {
-      throw new ApiError(409, 'This call has ended', { code: 'CALL_ENDED' })
+      }, { upsert: true, new: true })
+    } catch (err) {
+      if ((err as { code?: number })?.code !== 11000) throw err
+      session = await CallSession.findOne(active)
+      if (!session) throw callEnded()
+    }
+
+    const current = await loadBookingForCall(input.bookingId)
+    if (bookingContext(current) !== context || !['Upcoming', 'Active'].includes(current.status)) {
+      if (session.bookingContext === context) await closeCall({ _id: session._id })
+      throw callEnded()
+    }
+    if (session.bookingContext !== context) {
+      // This also retires legacy, booking-only channels on first use.
+      await closeCall({ _id: session._id })
+      continue
+    }
+    if (await hasEndedCall(booking)) {
+      await closeCall({ _id: session._id })
+      throw callEnded()
+    }
+    return {
+      sessionId: String(session._id),
+      bookingId: String(booking._id),
+      status: session.status,
+      callType,
+      channel: session.channel,
+      uid,
+      ...issueToken(session.channel, uid),
     }
   }
-
-  return {
-    sessionId: String(session._id),
-    bookingId: String(booking._id),
-    status: session.status,
-    callType,
-    provider: issued.provider,
-    appId: issued.appId,
-    channel,
-    token: issued.token,
-    uid,
-    expiresInSeconds: issued.expiresInSeconds,
-  }
+  throw callEnded()
 }
 
-export async function renewCallToken(input: {
-  userId: string
-  role: string
-  sessionId: string
-}) {
-  const session = await CallSession.findById(input.sessionId)
-  if (!session) throw new ApiError(404, 'Call session not found', { code: 'CALL_NOT_FOUND' })
-  if (session.status === 'ended' || session.endedAt) {
-    throw new ApiError(409, 'This call has ended', { code: 'CALL_ENDED' })
-  }
-  await assertJoinableBooking({
-    userId: input.userId,
-    role: input.role,
-    bookingId: String(session.bookingId),
-    callType: session.callType,
-  })
-  const uid = stubUid(input.userId)
-  const issued = issueToken(session.channel, uid)
-  return {
-    sessionId: String(session._id),
-    status: session.status,
-    provider: issued.provider,
-    appId: issued.appId,
-    channel: session.channel,
-    token: issued.token,
-    uid,
-    expiresInSeconds: issued.expiresInSeconds,
-  }
-}
-
-export async function endCallSession(input: { userId: string; role: string; sessionId: string }) {
-  const session = await CallSession.findById(input.sessionId)
+// Reads and renewals must still refer to the current appointment, even when
+// another API instance changed it or an earlier notification was interrupted.
+async function readSession(input: SessionRequest) {
+  const session = await CallSession.findById(input.sessionId).lean()
   if (!session) throw new ApiError(404, 'Call session not found', { code: 'CALL_NOT_FOUND' })
   const booking = await loadBookingForCall(String(session.bookingId))
-  await assertCanJoinCall({ userId: input.userId, role: input.role, booking })
-  await CallSession.updateMany(
-    { bookingId: booking._id, status: 'active' },
-    { $set: { status: 'ended', endedAt: new Date() } },
-  )
+  await assertCanJoinCall({ ...input, booking })
+  if (session.status === 'ended' || session.endedAt) return { session, ended: true }
+
+  try {
+    if (session.bookingContext !== bookingContext(booking)) throw callEnded()
+    await requireLiveBooking(booking, session.callType)
+  } catch (error) {
+    if (!(error instanceof ApiError)) throw error
+    await closeCall({ _id: session._id })
+    return { session, ended: true }
+  }
+  return { session, ended: false }
+}
+
+export async function renewCallToken(input: SessionRequest) {
+  const { session, ended } = await readSession(input)
+  if (ended) throw callEnded()
+  const uid = callUid(input.userId)
+  return {
+    sessionId: String(session._id),
+    status: session.status,
+    channel: session.channel,
+    uid,
+    ...issueToken(session.channel, uid),
+  }
+}
+
+export async function endCallSession(input: SessionRequest) {
+  const { session, ended } = await readSession(input)
+  if (!ended) await closeCall({ _id: session._id }, 'hangup')
   return { sessionId: String(session._id), status: 'ended' as const, ended: true }
 }
 
-export async function getCallSessionStatus(input: { userId: string; role: string; sessionId: string }) {
-  const session = await CallSession.findById(input.sessionId)
-  if (!session) throw new ApiError(404, 'Call session not found', { code: 'CALL_NOT_FOUND' })
-  const booking = await loadBookingForCall(String(session.bookingId))
-  await assertCanJoinCall({ userId: input.userId, role: input.role, booking })
-  const ended = session.status === 'ended' || Boolean(session.endedAt)
-  return {
-    sessionId: String(session._id),
-    status: ended ? ('ended' as const) : ('active' as const),
-    ended,
-  }
+export async function getCallSessionStatus(input: SessionRequest) {
+  const { session, ended } = await readSession(input)
+  return { sessionId: String(session._id), status: ended ? 'ended' : 'active', ended }
 }
 
 /** @deprecated Prefer createCallSession — kept for Phase 3 clients. */

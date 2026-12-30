@@ -5,6 +5,7 @@ const bookingLocationSchema = new Schema(
     bookingId: { type: Schema.Types.ObjectId, ref: 'Booking', required: true, index: true },
     accountUserId: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
     professionalId: { type: String, required: true, index: true },
+    assignmentId: { type: Schema.Types.ObjectId, ref: 'Assignment' },
     lat: { type: Number, required: true },
     lng: { type: Number, required: true },
     accuracyMeters: { type: Number },
@@ -14,7 +15,8 @@ const bookingLocationSchema = new Schema(
   { timestamps: true },
 )
 
-bookingLocationSchema.index({ bookingId: 1, recordedAt: -1 })
+// Seek straight to the newest points for this assignment, including on reconnect.
+bookingLocationSchema.index({ bookingId: 1, professionalId: 1, assignmentId: 1, recordedAt: -1 })
 
 export type BookingLocationDocument = InferSchemaType<typeof bookingLocationSchema> & {
   _id: Types.ObjectId

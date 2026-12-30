@@ -13,12 +13,16 @@ const callSessionSchema = new Schema(
     provider: { type: String, enum: ['stub', 'agora'], required: true, default: 'stub' },
     status: { type: String, enum: CALL_STATUSES, required: true, default: 'active', index: true },
     channel: { type: String, required: true, index: true },
+    bookingContext: String,
+    endReason: { type: String, enum: ['hangup', 'booking_changed'] },
     createdByUserId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
     startedAt: { type: Date, required: true, default: Date.now },
     endedAt: { type: Date },
   },
   { timestamps: true },
 )
+
+callSessionSchema.index({ bookingId: 1, status: 1 })
 
 // At most ONE active session per booking — prevents concurrent duplicate sessions.
 callSessionSchema.index(

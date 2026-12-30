@@ -3,6 +3,7 @@ import { User } from '../auth/user.model.js'
 import { PatientProfile } from '../users/patientProfile.model.js'
 import { accruePayoutForCompletedBooking } from '../finance/finance.service.js'
 import { Booking } from '../bookings/booking.model.js'
+import { syncBookingCall } from '../calls/callLifecycle.js'
 import {
   allowedNextBookingStatuses,
   assertBookingTransition,
@@ -347,6 +348,7 @@ export async function cancelBooking(id: string, adminUserId: string, reason?: st
     note: `${why} (cancel ≠ automatic refund)`,
   })
   await b.save()
+  await syncBookingCall(b)
   await releaseInterval({
     professionalId: b.professionalId,
     scheduledDate: b.scheduledDate,
@@ -378,6 +380,7 @@ export async function setBookingStatus(id: string, status: string, adminUserId: 
   b.timeline.push({ at: new Date(), status: next, note: `Admin set status to ${next}` })
   await b.save()
   if (next === 'Completed') {
+    await syncBookingCall(b)
     await accruePayoutForCompletedBooking(String(b._id)).catch(() => undefined)
   }
   await AuditLog.create({

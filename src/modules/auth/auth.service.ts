@@ -88,6 +88,9 @@ export async function loginUser(input: LoginBody, meta: { userAgent?: string; ip
 }
 
 async function issueSession(user: UserDocument, meta: { userAgent?: string; ip?: string }) {
+  if (user.callDemoExpiresAt && user.callDemoExpiresAt.getTime() <= Date.now()) {
+    throw new ApiError(403, 'This temporary call demo has expired', { code: 'DEMO_EXPIRED' })
+  }
   const accessToken = createAccessToken({
     sub: String(user._id),
     email: user.email,

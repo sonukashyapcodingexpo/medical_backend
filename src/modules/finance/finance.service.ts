@@ -58,7 +58,7 @@ export async function createInvoiceForPaidPayment(payment: PaymentDocument) {
       : { commissionPercent: 0, commissionPaise: 0, netProfessionalPaise: 0 }
 
   return Invoice.create({
-    invoiceNumber: `${payment.providerOrderId?.startsWith('SAMPLE-') ? 'SAMPLE-' : ''}${generateInvoiceNumber()}`,
+    invoiceNumber: `${payment.provider === 'mock' || payment.providerOrderId?.startsWith('SAMPLE-') ? 'SAMPLE-' : ''}${generateInvoiceNumber()}`,
     paymentId: payment._id,
     accountUserId: payment.accountUserId,
     targetType: payment.targetType,
@@ -96,7 +96,7 @@ export async function recordRefundOnInvoice(
 /** Idempotently accrue a pending payout item when a booking is marked Completed. */
 export async function accruePayoutForCompletedBooking(bookingId: string) {
   const booking = await Booking.findById(bookingId)
-  if (!booking || !booking.professionalId) return null
+  if (!booking || !booking.professionalId || booking.callDemoExpiresAt) return null
 
   const existing = await Payout.findOne({ bookingIds: booking._id })
   if (existing) return existing
@@ -186,7 +186,7 @@ export async function listInvoices(
   }
 }
 
-/** A print-ready view for an admin, with only the details needed on a receipt. */
+/** Load only after the caller has checked permission to read this invoice. */
 export async function getInvoiceDetail(id: string) {
   if (!Types.ObjectId.isValid(id)) throw new ApiError(400, 'Invalid invoice ID')
   const invoice = await Invoice.findById(id)
@@ -198,7 +198,8 @@ export async function getInvoiceDetail(id: string) {
     ),
     AppSettings.findOne({ key: 'default' }),
   ])
-  const sample = payment?.providerOrderId?.startsWith('SAMPLE-') ?? false
+  const sample = invoice.invoiceNumber.startsWith('SAMPLE-') || payment?.provider === 'mock' ||
+    Boolean(payment?.providerOrderId?.startsWith('SAMPLE-'))
   let address = ''
   let customerState = ''
   let lines: Array<{

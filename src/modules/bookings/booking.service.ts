@@ -3,6 +3,7 @@ import { env } from '../../config/env.js'
 import { ApiError } from '../../utils/ApiError.js'
 import { AppSettings } from '../admin/appSettings.model.js'
 import { Professional } from '../catalog/professional.model.js'
+import { hasEndedCall, syncBookingCall } from '../calls/callLifecycle.js'
 import {
   assertValidAppointmentDateTime,
   isSlotWithinAvailability,
@@ -60,6 +61,7 @@ export function serializeBooking(doc: BookingDocument) {
     scheduledSlotEnd: doc.scheduledSlotEnd,
     slotKey: doc.slotKey,
     mode: doc.mode,
+    callDemoExpiresAt: doc.callDemoExpiresAt?.toISOString(),
     paymentId: doc.paymentId ? String(doc.paymentId) : undefined,
     reservationExpiresAt: doc.reservationExpiresAt?.toISOString(),
     cancelReason: doc.cancelReason ?? undefined,
@@ -299,7 +301,7 @@ export async function getBookingForAccount(accountUserId: string, bookingId: str
 
 export async function getBookingDetail(accountUserId: string, bookingId: string) {
   const booking = await getBookingForAccount(accountUserId, bookingId)
-  return serializeBooking(booking)
+  return { ...serializeBooking(booking), callEnded: await hasEndedCall(booking) }
 }
 
 /** Parse a scheduled IST slot start (`YYYY-MM-DD`, `HH:mm`) to a UTC timestamp. */
@@ -382,6 +384,7 @@ export async function cancelBooking(
     note: `${reason ? `${reason} — ` : ''}${policy.refundPolicyNote}`,
   })
   await booking.save()
+  await syncBookingCall(booking)
   await releaseInterval({
     professionalId: booking.professionalId,
     scheduledDate: booking.scheduledDate,
@@ -529,6 +532,7 @@ export async function rescheduleBooking(input: {
     note: `Rescheduled from ${oldDate} ${oldStart}–${oldEnd} to ${input.scheduledDate} ${input.scheduledSlotStart}–${input.scheduledSlotEnd}${input.reason ? ` (${input.reason})` : ''}`,
   })
   await booking.save()
+  await syncBookingCall(booking)
   return serializeBooking(booking)
 }
 

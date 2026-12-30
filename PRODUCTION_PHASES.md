@@ -60,8 +60,7 @@ After backend phases below, remaining work outside this repo plan is mainly: **r
 1. Document and enforce: patient/professional list/detail DTOs **omit** professional personal phone (or mask).  
 2. Extend call session contract:
    - `POST /api/v1/calls/sessions` (or evolve `/video/sessions`)
-   - Body: `{ bookingId, callType: 'video' | 'audio' }`
-   - Allow `booking.mode === 'video'` → `video`; `booking.mode === 'on_call'` → `audio` (optional video later)
+   - Send `{ bookingId }`. The API resolves `video` to a video session and `on_call` to an audio session. The optional `callType` remains available for older clients.
    - Auth: booking account holder **or** assigned professional only  
 3. Response (no phone fields):
 
@@ -73,16 +72,18 @@ After backend phases below, remaining work outside this repo plan is mainly: **r
     "callType": "audio",
     "provider": "agora",
     "appId": "...",
-    "channel": "hh-call-<bookingId>",
+    "sessionId": "...",
+    "channel": "hh-call-<bookingId>-<roomId>",
     "token": "...",
     "uid": 12345,
-    "expiresInSeconds": 3600
+    "expiresInSeconds": 120
   }
 }
 ```
 
 4. OpenAPI updated; Vitest for: on_call allowed, video allowed, wrong user 403, phone absent from professional public DTO.  
-5. Optional `CallSession` collection: bookingId, callType, channel, startedAt, endedAt, createdByUserId.
+5. Use the returned channel as supplied. Reassignment and rescheduling retire the previous channel. An explicit hangup ends the consultation. Completion and cancellation close the room for both participants.
+6. `GET /calls/sessions/:id?watch=1` waits up to four seconds for the local API instance to signal closure. Repeat the request to recheck the booking across instances. Without `watch` the endpoint returns immediately.
 
 ### Gate
 
@@ -102,7 +103,7 @@ Tests green + OpenAPI frozen for calls. **Do not** start Phase B until this cont
 |----------|------------------|
 | `AGORA_APP_ID` | Yes |
 | `AGORA_APP_CERTIFICATE` | Yes |
-| `AGORA_TOKEN_TTL_SECONDS` | No (default 3600) |
+| `AGORA_TOKEN_TTL_SECONDS` | Optional. The call service caps issued tokens at 120 seconds. |
 | `AGORA_ENABLED` | No (default true when secrets present) |
 
 2. Service: build channel name, numeric uid, RTC token (official Agora algorithm / maintained package).  
@@ -134,6 +135,7 @@ Website + Flutter: Agora SDK join using backend `appId` / `channel` / `token` / 
 | bookingId | ref |
 | accountUserId | patient account (denormalized) |
 | professionalId | catalog/public id |
+| assignmentId | Current assignment. Direct bookings can have no assignment record. |
 | lat, lng | numbers |
 | accuracyMeters? | optional |
 | recordedAt | server or client timestamp |
@@ -143,9 +145,22 @@ Website + Flutter: Agora SDK join using backend `appId` / `channel` / `token` / 
 
 | Method | Path | Who | Purpose |
 |--------|------|-----|---------|
-| POST | `/api/v1/bookings/:id/location` | Assigned professional | Upsert latest point (rate-limit) |
+| POST | `/api/v1/bookings/:id/location` | Assigned professional | Append a point. Send the assignment ID with the coordinates. |
 | GET | `/api/v1/bookings/:id/location` | Patient owner, assigned pro, admin | Latest point |
 | GET | `/api/v1/bookings/:id/location/history` | Same | Optional last N points |
+| GET | `/api/v1/bookings/:id/location/live` | Same | Booking status, assignment ID, professional ID, sharing eligibility, history limit and newest points first |
+
+   On the first live request, omit `after`. On subsequent requests pass the latest
+   `recordedAt` as `after` and the current `assignmentId`. Use `checkOnly=true`
+   for an eligibility check without location data. Clear the local route when the
+   assignment changes or sharing is no longer allowed. Stop polling when the booking
+   leaves Upcoming or Active. The legacy latest and history endpoints return 409
+   when tracking has ended.
+
+   Authenticated tracking requests share a limit of 60 per minute per account on
+   each API instance. `LOCATION_HISTORY_LIMIT` defaults to 50 and responses are
+   capped at 200 points. Existing points without an assignment ID are excluded
+   from assigned visits. A fresh GPS update starts the new route.
 
 3. Rules:
    - Only when booking status ∈ `Upcoming` | `Active` (product may tighten).  

@@ -1,11 +1,16 @@
 import { env } from '../../config/env.js'
 import { ApiError } from '../../utils/ApiError.js'
+import { Assignment } from '../assignment/assignment.model.js'
 import { Professional } from '../catalog/professional.model.js'
 import { ProfessionalAccount } from '../professionals/professionalAccount.model.js'
-import { Booking } from './booking.model.js'
-import { BookingLocation } from './bookingLocation.model.js'
+import { Booking, type BookingDocument } from './booking.model.js'
+import { BookingLocation, type BookingLocationDocument } from './bookingLocation.model.js'
 
-function serialize(doc: InstanceType<typeof BookingLocation>) {
+type Visit = Pick<BookingDocument, '_id' | 'accountUserId' | 'professionalId' | 'currentAssignmentId' | 'status'>
+type Reader = { userId: string; role: string; bookingId: string }
+const historyLimit = Math.min(env.LOCATION_HISTORY_LIMIT, 200)
+
+function serialize(doc: BookingLocationDocument) {
   return {
     bookingId: String(doc.bookingId),
     professionalId: doc.professionalId,
@@ -14,35 +19,68 @@ function serialize(doc: InstanceType<typeof BookingLocation>) {
     accuracyMeters: doc.accuracyMeters ?? undefined,
     recordedAt: doc.recordedAt.toISOString(),
     source: doc.source,
-    // Never include phone numbers.
   }
 }
 
-async function assertAssignedProfessional(userId: string, bookingProfessionalId?: string) {
-  if (!bookingProfessionalId) {
-    throw new ApiError(409, 'Booking has no assigned professional', { code: 'NO_PROFESSIONAL' })
+async function loadVisit(id: string): Promise<Visit> {
+  const booking = await Booking.findById(id)
+    .select('accountUserId professionalId currentAssignmentId status')
+    .lean()
+  if (!booking) throw new ApiError(404, 'Booking not found', { code: 'BOOKING_NOT_FOUND' })
+  return booking
+}
+
+function isLive(booking: Visit) {
+  return booking.status === 'Upcoming' || booking.status === 'Active'
+}
+
+function requireLive(booking: Visit) {
+  if (!isLive(booking)) {
+    throw new ApiError(409, 'Location sharing has ended for this booking', {
+      code: 'LOCATION_NOT_ALLOWED',
+    })
   }
-  const linked = await ProfessionalAccount.findOne({
-    accountUserId: userId,
-    publicProfessionalId: bookingProfessionalId,
-  })
-  if (linked) return
-  const pro = await Professional.findOne({ _id: bookingProfessionalId, accountUserId: userId })
-  if (pro) return
-  throw new ApiError(403, 'Only the assigned professional may post location', {
+}
+
+async function canShare(booking: Visit) {
+  if (!isLive(booking) || !booking.professionalId) return false
+  // Direct bookings can have a linked professional without an assignment record.
+  if (!booking.currentAssignmentId) return true
+  return Boolean(await Assignment.exists({
+    _id: booking.currentAssignmentId,
+    bookingId: booking._id,
+    professionalId: booking.professionalId,
+    status: { $in: ['accepted', 'assigned'] },
+  }))
+}
+
+async function assertAssignedProfessional(userId: string, professionalId?: string | null) {
+  if (professionalId) {
+    const account = await ProfessionalAccount.findOne({ accountUserId: userId })
+      .select('publicProfessionalId operationalState').lean()
+    if (account) {
+      if (account.operationalState === 'active' && account.publicProfessionalId === professionalId) return
+    } else if (await Professional.exists({ _id: professionalId, accountUserId: userId, active: true })) {
+      return
+    }
+  }
+  throw new ApiError(403, 'Only the assigned professional may share location', {
     code: 'LOCATION_FORBIDDEN',
   })
 }
 
-async function assertCanReadLocation(userId: string, role: string, booking: InstanceType<typeof Booking>) {
-  if (role === 'admin') return
-  if (String(booking.accountUserId) === userId) return
-  await assertAssignedProfessional(userId, booking.professionalId ?? undefined)
+async function readVisit(input: Reader) {
+  const booking = await loadVisit(input.bookingId)
+  if (input.role !== 'admin' && String(booking.accountUserId) !== input.userId) {
+    await assertAssignedProfessional(input.userId, booking.professionalId)
+  }
+  return booking
 }
 
 export async function postBookingLocation(input: {
   userId: string
   bookingId: string
+  assignmentId?: string
   lat: number
   lng: number
   accuracyMeters?: number
@@ -52,55 +90,73 @@ export async function postBookingLocation(input: {
     throw new ApiError(400, 'Invalid coordinates', { code: 'VALIDATION_ERROR' })
   }
 
-  const booking = await Booking.findById(input.bookingId)
-  if (!booking) throw new ApiError(404, 'Booking not found', { code: 'BOOKING_NOT_FOUND' })
-  if (!['Upcoming', 'Active'].includes(booking.status)) {
-    throw new ApiError(409, 'Location updates not allowed for this booking status', {
-      code: 'LOCATION_NOT_ALLOWED',
-    })
+  const booking = await loadVisit(input.bookingId)
+  requireLive(booking)
+  await assertAssignedProfessional(input.userId, booking.professionalId)
+  if ((input.assignmentId && input.assignmentId !== String(booking.currentAssignmentId)) ||
+      !(await canShare(booking))) {
+    throw new ApiError(409, 'This assignment is no longer live', { code: 'ASSIGNMENT_CHANGED' })
   }
-  await assertAssignedProfessional(input.userId, booking.professionalId ?? undefined)
 
+  // A device with a fast clock must not push the route cursor into the future.
+  const now = Date.now()
   const created = await BookingLocation.create({
     bookingId: booking._id,
     accountUserId: booking.accountUserId,
     professionalId: booking.professionalId!,
+    assignmentId: booking.currentAssignmentId,
     lat: input.lat,
     lng: input.lng,
     accuracyMeters: input.accuracyMeters,
-    recordedAt: input.recordedAt ? new Date(input.recordedAt) : new Date(),
+    recordedAt: new Date(input.recordedAt ? Math.min(Date.parse(input.recordedAt), now) : now),
     source: 'professional_app',
   })
   return serialize(created)
 }
 
-export async function getLatestBookingLocation(input: {
-  userId: string
-  role: string
-  bookingId: string
-}) {
-  const booking = await Booking.findById(input.bookingId)
-  if (!booking) throw new ApiError(404, 'Booking not found', { code: 'BOOKING_NOT_FOUND' })
-  await assertCanReadLocation(input.userId, input.role, booking)
-
-  const latest = await BookingLocation.findOne({ bookingId: booking._id }).sort({ recordedAt: -1 })
-  if (!latest) {
-    throw new ApiError(404, 'No location yet', { code: 'LOCATION_NOT_FOUND' })
-  }
-  return serialize(latest)
+async function readPoints(booking: Visit, limit: number, after?: string) {
+  // Never replay an earlier assignment, even if the same professional returns.
+  const rows = await BookingLocation.find({
+    bookingId: booking._id,
+    professionalId: booking.professionalId,
+    assignmentId: booking.currentAssignmentId ?? null,
+    ...(after ? { recordedAt: { $gt: new Date(after) } } : {}),
+  }).sort({ recordedAt: -1 }).limit(limit).lean()
+  return rows.map(serialize)
 }
 
-export async function getBookingLocationHistory(input: {
-  userId: string
-  role: string
-  bookingId: string
-}) {
-  const booking = await Booking.findById(input.bookingId)
-  if (!booking) throw new ApiError(404, 'Booking not found', { code: 'BOOKING_NOT_FOUND' })
-  await assertCanReadLocation(input.userId, input.role, booking)
+export async function getLatestBookingLocation(input: Reader) {
+  const booking = await readVisit(input)
+  requireLive(booking)
+  const [latest] = await canShare(booking) ? await readPoints(booking, 1) : []
+  if (!latest) throw new ApiError(404, 'No location yet', { code: 'LOCATION_NOT_FOUND' })
+  return latest
+}
 
-  const rows = await BookingLocation.find({ bookingId: booking._id })
-    .sort({ recordedAt: -1 })
-    .limit(env.LOCATION_HISTORY_LIMIT)
-  return rows.map(serialize)
+export async function getBookingLocationHistory(input: Reader) {
+  const booking = await readVisit(input)
+  requireLive(booking)
+  return await canShare(booking) ? readPoints(booking, historyLimit) : []
+}
+
+export async function getLiveTracking(input: Reader & {
+  after?: string
+  assignmentId?: string
+  checkOnly?: 'true'
+}) {
+  const booking = await readVisit(input)
+  const assignmentId = booking.currentAssignmentId?.toString()
+  const sharingAllowed = await canShare(booking)
+  const after = assignmentId === input.assignmentId ? input.after : undefined
+  const rows = sharingAllowed && !input.checkOnly ? await readPoints(booking, historyLimit, after) : []
+  return {
+    status: booking.status,
+    professionalId: booking.professionalId ?? null,
+    assignmentId: assignmentId ?? null,
+    sharingAllowed,
+    limit: historyLimit,
+    points: rows.map(({ lat, lng, accuracyMeters, recordedAt }) => ({
+      lat, lng, accuracyMeters, recordedAt,
+    })),
+  }
 }

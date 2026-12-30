@@ -287,6 +287,12 @@ Seed parity: website `src/data/*`, Flutter mocks, SuperAdmin starters. Older see
 
 For a development database, `npm run seed:demo` adds one clearly named sample patient, two care bookings, an equipment rental, mock paid payments, and three `SAMPLE-` invoices. It is repeatable and leaves other records untouched. These sample payments do not collect money. Sign in to the patient website using `sample.patient@healthhome.example` and `SamplePatient!2026` to view the sample bookings. SuperAdmin shows the invoices under Finance → Invoices, where they can be viewed and printed. The sample amounts appear in finance totals until removed from the development database.
 
+### Private live call test
+
+An operator can run `node dist/scripts/createCallDemo.js --create` after building the API. Each invocation creates a new private pair of accounts and two zero-price bookings in the configured MongoDB database. The transaction requires a replica set. Use the generated private file in the operator's home folder for the login URLs and credentials. Keep it out of source control and delete it after testing.
+
+Open the two links in separate browsers, sign in and choose the same call on both. Only these test bookings allow repeated sessions for seven days. Each hangup closes its room. After expiry the accounts cannot sign in or refresh, and call access stops. The demo doctor stays outside the public catalog. The script does not process payments or create invoices. Calls use the configured Agora project.
+
 ### 8.3 Availability, bookings, assignment
 
 **AvailabilitySlot** / deterministic `slotKey`:  

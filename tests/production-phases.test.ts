@@ -10,6 +10,10 @@ import { Professional } from '../src/modules/catalog/professional.model.js'
 import { User } from '../src/modules/auth/user.model.js'
 import { Booking } from '../src/modules/bookings/booking.model.js'
 import { Assignment } from '../src/modules/assignment/assignment.model.js'
+import { assignProfessional, getAssignmentForProfessional, listProfessionalAssignments } from '../src/modules/assignment/assignment.service.js'
+import { cancelBooking } from '../src/modules/bookings/booking.service.js'
+import { setBookingStatus } from '../src/modules/admin/adminOps.service.js'
+import { CallSession } from '../src/modules/calls/callSession.model.js'
 import { buildAgoraRtcToken } from '../src/modules/calls/agoraToken.js'
 import { createProviderIntent, verifyRazorpayWebhookSignature } from '../src/modules/payments/providers/paymentProvider.js'
 import { createUploadDescriptor } from '../src/modules/storage/objectStorage.js'
@@ -154,6 +158,89 @@ describe('Production phases A–F', () => {
   })
 
   describe('Phase A — privacy + call contract', () => {
+    const sessions = `${env.API_PREFIX}/calls/sessions`
+    const join = (bookingId: string, token = patientToken) =>
+      request(app).post(sessions).set('Authorization', `Bearer ${token}`).send({ bookingId })
+
+    async function liveBooking(suffix: string) {
+      const original = await Booking.findById(videoBookingId).orFail()
+      return Booking.create({
+        ...original.toObject(),
+        _id: undefined,
+        slotKey: `call-test-${suffix}`,
+        currentAssignmentId: undefined,
+      })
+    }
+
+    it('resolves an audio booking without requiring a call type from the browser', async () => {
+      const joined = await join(onCallBookingId)
+      expect(joined.status).toBe(201)
+      expect(joined.body.data.callType).toBe('audio')
+    })
+
+    it('allows repeat test calls only inside the private demo period', async () => {
+      const original = await Booking.findById(videoBookingId).orFail()
+      const professionalId = 'call-demo-example'
+      const booking = new Booking({
+        ...original.toObject(), _id: undefined, professionalId, pricePaise: 0, paymentId: undefined,
+        status: 'Active', scheduledDate: '2020-01-01', callDemoExpiresAt: new Date(Date.now() + 60_000),
+        slotKey: `call-demo:${professionalId}:${original.accountUserId}:video`,
+      })
+      const assignment = await Assignment.create({ bookingId: booking._id, professionalId, status: 'accepted' })
+      booking.currentAssignmentId = assignment._id
+      await booking.save()
+      const id = String(booking._id)
+      const first = (await join(id)).body.data
+      await request(app).post(`${sessions}/${first.sessionId}/end`)
+        .set('Authorization', `Bearer ${patientToken}`).expect(200)
+      const second = (await join(id)).body.data
+      expect(second.channel).not.toBe(first.channel)
+      expect((await join(id, strangerToken)).status).toBe(403)
+      await Booking.collection.updateOne({ _id: booking._id }, { $set: { callDemoExpiresAt: new Date(0) } })
+      expect((await join(id)).body.code).toBe('DEMO_EXPIRED')
+    })
+
+    it('lists paid direct calls only for the selected professional', async () => {
+      const rows = await listProfessionalAssignments('priya')
+      expect(rows).toContainEqual(expect.objectContaining({ bookingId: videoBookingId, directBooking: true }))
+      expect(await getAssignmentForProfessional(videoBookingId, 'priya')).toMatchObject({ serviceMode: 'video' })
+      await expect(getAssignmentForProfessional(videoBookingId, 'rajesh')).rejects.toMatchObject({ statusCode: 404 })
+    })
+
+    it.each(['Cancelled', 'Completed'])('retires the active session when the booking is %s', async (state) => {
+      const booking = await liveBooking(state)
+      const id = String(booking._id)
+      const joined = await join(id)
+      const sessionId = joined.body.data.sessionId
+      if (state === 'Cancelled') await cancelBooking(String(booking.accountUserId), id)
+      else await setBookingStatus(id, state, proUserId)
+      expect(await CallSession.findById(sessionId)).toMatchObject({ status: 'ended' })
+      for (const token of [patientToken, proToken]) {
+        const result = await request(app).get(`${sessions}/${sessionId}`).set('Authorization', `Bearer ${token}`)
+        expect(result.body.data.ended).toBe(true)
+      }
+      expect((await join(id)).status).toBe(409)
+    })
+
+    it('isolates a replacement and ignores a delayed hangup from the previous session', async () => {
+      const booking = await liveBooking('replacement')
+      const bookingId = String(booking._id)
+      const first = (await join(bookingId, proToken)).body.data
+      const replacement = await assignProfessional({
+        bookingId, professionalId: 'rajesh', adminUserId: proUserId, reassign: true,
+      })
+      await Assignment.findByIdAndUpdate(replacement.assignment.id, { status: 'accepted' })
+      const next = (await join(bookingId)).body.data
+      expect(next.sessionId).not.toBe(first.sessionId)
+      expect(next.channel).not.toBe(first.channel)
+      const renewal = await request(app).post(`${sessions}/${first.sessionId}/renew`)
+        .set('Authorization', `Bearer ${proToken}`)
+      expect(renewal.status).toBe(403)
+      await request(app).post(`${sessions}/${first.sessionId}/end`)
+        .set('Authorization', `Bearer ${patientToken}`).expect(200)
+      expect((await join(bookingId)).body.data.sessionId).toBe(next.sessionId)
+    })
+
     it('strips professional phone/email from public catalog', async () => {
       const res = await request(app).get(`${env.API_PREFIX}/catalog/professionals/rajesh`)
       expect(res.status).toBe(200)
@@ -253,6 +340,11 @@ describe('Production phases A–F', () => {
         .get(`${env.API_PREFIX}/calls/sessions/${joined.body.data.sessionId}`)
         .set('Authorization', `Bearer ${proToken}`)
       expect(status.body.data.ended).toBe(true)
+      const detail = await request(app)
+        .get(`${env.API_PREFIX}/bookings/${videoBookingId}`)
+        .set('Authorization', `Bearer ${patientToken}`)
+      expect(detail.body.data.callEnded).toBe(true)
+      expect(await getAssignmentForProfessional(videoBookingId, 'priya')).toMatchObject({ callEnded: true })
       const rejoin = await request(app)
         .post(`${env.API_PREFIX}/calls/sessions`)
         .set('Authorization', `Bearer ${patientToken}`)

@@ -15,6 +15,7 @@ import { ensureDefaultSpecialties } from '../catalog/catalog.service.js'
 import { PRICE_STATUSES } from '../catalog/catalog.types.js'
 import { accruePayoutForCompletedBooking } from '../finance/finance.service.js'
 import { Booking } from '../bookings/booking.model.js'
+import { syncBookingCall } from '../calls/callLifecycle.js'
 import { assertBookingTransition } from '../bookings/bookingTransitions.js'
 import { Review } from '../reviews/review.model.js'
 import { User } from '../auth/user.model.js'
@@ -726,6 +727,7 @@ catalogAdminRouter.post(
     booking.status = 'Completed'
     booking.timeline.push({ at: new Date(), status: 'Completed', note: 'Admin completed' })
     await booking.save()
+    await syncBookingCall(booking)
     await accruePayoutForCompletedBooking(String(booking._id)).catch(() => undefined)
     await writeAudit({
       actorUserId: req.user!.id,
